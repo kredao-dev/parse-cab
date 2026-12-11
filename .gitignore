@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.cache/
+preprocessed/
+out/
+result.json
+result_raw.json
