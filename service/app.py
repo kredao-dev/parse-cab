@@ -1,0 +1,409 @@
+"""Микросервис разбора расписания по фото.
+
+Один HTTP-сервис: принимает фотографии, отдаёт JSON с кабинетами в формате
+электронного расписания. Задания выполняются в фоне (разбор 10 листов занимает
+несколько минут), результат лежит на диске и переживает перезапуск.
+
+Запуск:
+    uvicorn service.app:app --host 0.0.0.0 --port 8080
+
+Эндпоинты:
+    GET  /health                     — жив ли, какая модель
+    POST /jobs                       — загрузить фото (multipart, несколько файлов)
+    GET  /jobs                       — список заданий
+    GET  /jobs/{id}                  — статус и прогресс
+    GET  /jobs/{id}/result           — результат в формате ожидаемого JSON
+    GET  /jobs/{id}/flat             — плоский список для загрузки в базу
+    DELETE /jobs/{id}                — удалить задание и его файлы
+    GET  /groups                     — список групп из электронного расписания
+
+Доступ: если задан SERVICE_API_KEY, все запросы (кроме /health) требуют
+заголовок X-API-Key.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE_DIR))
+
+import parse_schedule as ps  # noqa: E402
+import schedule_api as api_mod  # noqa: E402
+from service import vk as vk_mod  # noqa: E402
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", BASE_DIR / "data"))
+JOBS_DIR = DATA_DIR / "jobs"
+MODEL = os.environ.get("POLZA_AI_MODEL", ps.DEFAULT_MODEL)
+FALLBACKS = [name.strip() for name in os.environ.get("POLZA_AI_FALLBACK", "").split(",") if name.strip()]
+SCHEDULE_API = os.environ.get("SCHEDULE_API_URL", api_mod.DEFAULT_API_URL)
+CLIENTS_URL = os.environ.get("CLIENTS_URL", ps.DEFAULT_CLIENTS_URL)
+API_KEY = os.environ.get("SERVICE_API_KEY", "")
+VK_TOKEN = os.environ.get("VK_ACCESS_TOKEN", "")
+WORKERS = int(os.environ.get("WORKERS", "1"))
+MAX_FILES = int(os.environ.get("MAX_FILES", "20"))
+MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "25"))
+
+ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+
+ps.load_dotenv(BASE_DIR / ".env")
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="parse-cab", version="1.0.0", description="Разбор расписания по фотографиям")
+_pool = ThreadPoolExecutor(max_workers=WORKERS)
+_lock = threading.Lock()
+_jobs: dict[str, "Job"] = {}
+
+
+# ---------------------------------------------------------------------------
+# Задания
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Job:
+    id: str
+    status: str = "queued"  # queued | running | done | failed
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    date: str = ""
+    group: str = ""
+    files: list[str] = field(default_factory=list)
+    photo_urls: list[str] = field(default_factory=list)
+    post: str = ""
+    pages_total: int = 0
+    pages_done: int = 0
+    groups: int = 0
+    rooms: int = 0
+    items: int = 0
+    cost_rub: float = 0.0
+    error: str = ""
+    warnings: list[str] = field(default_factory=list)
+    seconds: float = 0.0
+
+    def public(self) -> dict[str, Any]:
+        data = asdict(self)
+        data.pop("files", None)
+        data.pop("photo_urls", None)
+        data["files_count"] = len(self.files) or len(self.photo_urls)
+        return data
+
+    def save(self) -> None:
+        path = JOBS_DIR / self.id / "job.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @property
+    def dir(self) -> Path:
+        return JOBS_DIR / self.id
+
+
+def _load_jobs() -> None:
+    for job_file in sorted(JOBS_DIR.glob("*/job.json")):
+        try:
+            payload = json.loads(job_file.read_text(encoding="utf-8"))
+            job = Job(**payload)
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+        if job.status in ("running", "queued"):
+            job.status = "failed"
+            job.error = "сервис перезапущен во время разбора"
+            job.save()
+        _jobs[job.id] = job
+
+
+_load_jobs()
+
+
+def _require_key(x_api_key: str | None = Header(default=None)) -> None:
+    if API_KEY and x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="неверный или отсутствующий X-API-Key")
+
+
+# ---------------------------------------------------------------------------
+# Разбор
+# ---------------------------------------------------------------------------
+
+
+def _candidates() -> list[str]:
+    try:
+        return ps.fetch_candidate_groups(CLIENTS_URL, DATA_DIR / "cache")
+    except Exception:  # noqa: BLE001 - без списка тоже работаем
+        return []
+
+
+def _flatten(result: list[dict[str, Any]], raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Плоский список «группа/дата/пара/кабинет» — удобно грузить в базу."""
+    rows: list[dict[str, Any]] = []
+    for group in raw.get("groups", []):
+        name = group.get("client_name", "")
+        date = group.get("date", "")
+        for lesson in group.get("lessons", []):
+            items = lesson.get("items") or []
+            if not items:
+                continue
+            base = {
+                "client_name": name,
+                "date": date,
+                "lesson": lesson.get("number"),
+                "subject": items[0].get("subject", ""),
+                "kind": items[0].get("kind", ""),
+                "teacher": items[0].get("teacher", ""),
+                "source": items[0].get("source", ""),
+                "location": items[0].get("location", ""),
+                "confidence": items[0].get("confidence", 0),
+            }
+            if len(items) > 1:
+                base["items"] = [
+                    {
+                        "location": item.get("location", ""),
+                        "confidence": item.get("confidence", 0),
+                        "subject": item.get("subject", ""),
+                        "teacher": item.get("teacher", ""),
+                        "subgroup": item.get("subgroup", ""),
+                        "note": item.get("note", ""),
+                    }
+                    for item in items
+                ]
+            rows.append(base)
+    rows.sort(key=lambda row: (row["date"], row["client_name"], row["lesson"] or 0))
+    return rows
+
+
+def _run_job(job: Job) -> None:
+    started = time.time()
+    job.status = "running"
+    job.save()
+    try:
+        if job.photo_urls and not job.files:
+            input_dir = job.dir / "input"
+            for index, url in enumerate(job.photo_urls, start=1):
+                suffix = Path(url.split("?")[0]).suffix.lower()
+                if suffix not in ALLOWED_EXT:
+                    suffix = ".jpg"
+                name = f"{index:02d}{suffix}"
+                vk_mod.download(url, input_dir / name)
+                job.files.append(name)
+            job.pages_total = len(job.files)
+            job.save()
+
+        images = [str(job.dir / "input" / name) for name in job.files]
+        payload = ps.parse_schedule_images(
+            images,
+            date=job.date,
+            group=job.group,
+            clients=_candidates(),
+            model=MODEL,
+            fallback_models=FALLBACKS,
+            cache_dir=DATA_DIR / "cache",
+            concurrency=min(4, max(1, len(images))),
+            use_api=True,
+            api_url=SCHEDULE_API,
+        )
+        result = payload["result"]
+        raw = payload["raw"]
+        (job.dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        (job.dir / "raw.json").write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        (job.dir / "flat.json").write_text(
+            json.dumps(_flatten(result, raw), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        items = [item for group in raw["groups"] for lesson in group["lessons"] for item in lesson["items"]]
+        job.groups = len(result)
+        job.items = len(items)
+        job.rooms = sum(1 for item in items if item.get("location"))
+        job.cost_rub = float(raw.get("cost_rub") or 0)
+        job.warnings = raw.get("warnings") or []
+        job.pages_done = job.pages_total
+        job.status = "done"
+    except Exception as exc:  # noqa: BLE001 - задание не должно ронять сервис
+        job.status = "failed"
+        job.error = f"{type(exc).__name__}: {exc}"
+    finally:
+        job.seconds = round(time.time() - started, 1)
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+        job.save()
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "model": MODEL,
+        "fallbacks": FALLBACKS,
+        "schedule_api": SCHEDULE_API,
+        "workers": WORKERS,
+        "jobs": len(_jobs),
+        "data_dir": str(DATA_DIR),
+    }
+
+
+@app.get("/groups", dependencies=[Depends(_require_key)])
+def groups() -> dict[str, Any]:
+    candidates = _candidates()
+    return {"count": len(candidates), "groups": candidates}
+
+
+def _job_from_post(post: dict, date: str, group: str) -> Job:
+    urls = vk_mod.photos_from_post(post)
+    if not urls:
+        raise HTTPException(status_code=400, detail="в посте нет фотографий")
+    if len(urls) > MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"слишком много фото (максимум {MAX_FILES})")
+    text = str(post.get("text") or "")
+    resolved_date = ps.normalize_date(date) or vk_mod.date_from_text(text)
+    job = Job(
+        id=uuid.uuid4().hex[:12],
+        date=resolved_date,
+        group=group.strip(),
+        photo_urls=urls,
+        post=str(post.get("id") or ""),
+    )
+    job.pages_total = len(urls)
+    with _lock:
+        _jobs[job.id] = job
+    job.save()
+    _pool.submit(_run_job, job)
+    return job
+
+
+@app.post("/vk/event", status_code=202, dependencies=[Depends(_require_key)])
+async def vk_event(request: Request) -> dict[str, Any]:
+    """Принимает событие Callback API ВК (wall_post_new) или сам пост.
+
+    main.py колледжа может просто переслать тело события сюда:
+    `requests.post(PARSE_URL + "/vk/event", json=event)`.
+    """
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="тело должно быть JSON") from exc
+    post = payload.get("object") if isinstance(payload.get("object"), dict) else payload
+    job = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+    return {"job_id": job.id, "status": job.status, "photos": len(job.photo_urls), "date": job.date}
+
+
+@app.post("/vk/post", status_code=202, dependencies=[Depends(_require_key)])
+async def vk_post(request: Request) -> dict[str, Any]:
+    """Пост по owner_id/post_id (нужен VK_ACCESS_TOKEN в окружении)."""
+    if not VK_TOKEN:
+        raise HTTPException(status_code=503, detail="не задан VK_ACCESS_TOKEN")
+    payload = await request.json()
+    try:
+        owner_id = int(payload["owner_id"])
+        post_id = int(payload["post_id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="нужны owner_id и post_id (числа)") from exc
+    try:
+        post = vk_mod.fetch_post(owner_id, post_id, VK_TOKEN)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    job = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+    return {"job_id": job.id, "status": job.status, "photos": len(job.photo_urls), "date": job.date}
+
+
+@app.post("/jobs", status_code=202, dependencies=[Depends(_require_key)])
+async def create_job(
+    files: list[UploadFile] = File(...),
+    date: str = Form(default=""),
+    group: str = Form(default=""),
+) -> dict[str, Any]:
+    if not files:
+        raise HTTPException(status_code=400, detail="нет файлов")
+    if len(files) > MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"слишком много файлов (максимум {MAX_FILES})")
+
+    job_id = uuid.uuid4().hex[:12]
+    job = Job(id=job_id, date=ps.normalize_date(date), group=group.strip())
+    input_dir = job.dir / "input"
+    input_dir.mkdir(parents=True, exist_ok=True)
+
+    for index, upload in enumerate(files, start=1):
+        suffix = Path(upload.filename or "").suffix.lower()
+        if suffix not in ALLOWED_EXT:
+            shutil.rmtree(job.dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"неподдерживаемый формат: {upload.filename}")
+        name = f"{index:02d}{suffix}"
+        target = input_dir / name
+        size = 0
+        with target.open("wb") as handle:
+            while chunk := await upload.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_FILE_MB * 1024 * 1024:
+                    shutil.rmtree(job.dir, ignore_errors=True)
+                    raise HTTPException(status_code=413, detail=f"{upload.filename} больше {MAX_FILE_MB} МБ")
+                handle.write(chunk)
+        job.files.append(name)
+
+    job.pages_total = len(job.files)
+    with _lock:
+        _jobs[job.id] = job
+    job.save()
+    _pool.submit(_run_job, job)
+    return {"job_id": job.id, "status": job.status, "pages": job.pages_total}
+
+
+@app.get("/jobs", dependencies=[Depends(_require_key)])
+def list_jobs() -> dict[str, Any]:
+    items = sorted(_jobs.values(), key=lambda job: job.created_at, reverse=True)
+    return {"count": len(items), "jobs": [job.public() for job in items]}
+
+
+@app.get("/jobs/{job_id}", dependencies=[Depends(_require_key)])
+def get_job(job_id: str) -> dict[str, Any]:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="задание не найдено")
+    return job.public()
+
+
+@app.get("/jobs/{job_id}/result", dependencies=[Depends(_require_key)])
+def get_result(job_id: str) -> JSONResponse:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="задание не найдено")
+    path = job.dir / "result.json"
+    if job.status != "done" or not path.is_file():
+        raise HTTPException(status_code=409, detail=f"результат не готов (статус {job.status})")
+    return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
+
+
+@app.get("/jobs/{job_id}/flat", dependencies=[Depends(_require_key)])
+def get_flat(job_id: str) -> JSONResponse:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="задание не найдено")
+    path = job.dir / "flat.json"
+    if job.status != "done" or not path.is_file():
+        raise HTTPException(status_code=409, detail=f"результат не готов (статус {job.status})")
+    return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
+
+
+@app.delete("/jobs/{job_id}", dependencies=[Depends(_require_key)])
+def delete_job(job_id: str) -> dict[str, str]:
+    job = _jobs.pop(job_id, None)
+    if job is None:
+        raise HTTPException(status_code=404, detail="задание не найдено")
+    if job.status == "running":
+        _jobs[job_id] = job
+        raise HTTPException(status_code=409, detail="задание выполняется")
+    shutil.rmtree(job.dir, ignore_errors=True)
+    return {"deleted": job_id}

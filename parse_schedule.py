@@ -793,6 +793,7 @@ def parse_schedule_images(
     quiet: bool = True,
     use_api: bool = True,
     api_url: str = api_mod.DEFAULT_API_URL,
+    fallback_models: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Разбирает фотографии и возвращает {'result': [...], 'raw': {...}}."""
     load_dotenv()
@@ -806,6 +807,7 @@ def parse_schedule_images(
         cache_dir=Path(cache_dir),
         use_cache=True,
         verbose=not quiet,
+        fallback_models=list(fallback_models or []),
     )
     candidates = list(clients or [])
     image_paths = [Path(p) for p in paths]
@@ -825,7 +827,15 @@ def parse_schedule_images(
     result, raw_groups = build_result(pages)
     return {
         "result": result,
-        "raw": {"pages": [p["file"] for p in pages], "groups": raw_groups, "warnings": collect_warnings(pages)},
+        "raw": {
+            "model": reader.model,
+            "models_used": sorted(reader.used_models),
+            "cost_rub": round(reader.cost_rub, 2),
+            "calls": reader.calls,
+            "pages": [p["file"] for p in pages],
+            "groups": raw_groups,
+            "warnings": collect_warnings(pages),
+        },
     }
 
 

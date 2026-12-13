@@ -239,6 +239,17 @@ payload = parse_schedule_images(
 предупреждения: нечитаемые группы, пустые ячейки, непрочитанные кабинеты при
 наличии штрихов.
 
+## HTTP-сервис
+
+Для сервера колледжа есть обёртка: `service/` (FastAPI). Принимает фото,
+разбирает в фоне, отдаёт JSON — подробности и примеры в `service/README.md`.
+
+```bash
+docker compose -f service/docker-compose.yml up -d --build
+curl -X POST localhost:8080/jobs -F "files=@1.jpg" -F "date=2026-12-14"
+curl localhost:8080/jobs/<id>/flat      # строки для загрузки в базу
+```
+
 ## Какая модель и сколько это стоит
 
 По умолчанию — `qwen/qwen3-vl-8b-instruct`; резерв (`POLZA_AI_FALLBACK`) —
