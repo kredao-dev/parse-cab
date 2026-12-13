@@ -5,5 +5,10 @@ __pycache__/
 .cache/
 preprocessed/
 out/
+debug/
+debug_grid/
 result.json
 result_raw.json
+.ruff_cache/
+bench/cells/
+bench/montage_*.png

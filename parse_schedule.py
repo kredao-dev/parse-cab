@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""Распознавание расписания занятий по фотографиям.
+"""Распознавание расписания занятий по фотографиям (табличный пайплайн).
 
-Пайплайн:
-1. ImageMagick поднимает уровни (белый фон, контраст, резкость).
-2. Из API берётся список допустимых групп (без преподавателей).
-3. Polza.ai (OpenAI-совместимый API) сам находит группы на листе, сопоставляет
-   их с кандидатами и читает печатные пары и рукописные кабинеты.
-4. Результат собирается в JSON-массив формата ожидаемого.json:
-   по объекту на каждую распознанную группу (+ client_confidence).
+Как это работает:
+
+1. `schedule_grid` находит на фотографии сетку таблицы: выпрямляет лист,
+   находит колонки и строки, отделяет узкие колонки «Ауд» от широких колонок
+   предмета. Код группы и номер пары при этом читать не нужно.
+2. `schedule_reader` читает каждую ячейку отдельно: текст предмета и кабинеты
+   ручкой. Ячейка вырезается и увеличивается, поэтому рукописные цифры видно
+   так же хорошо, как на экране.
+3. Здесь результаты собираются в JSON формата `ожидаемый.json`: по объекту на
+   каждую группу с листа, `items` — подгруппы сверху вниз.
+
+Почему по ячейкам, а не целым листом: на фото 1280 px колонка «Ауд» занимает
+~28 px, а рукописная цифра — ~12 px. На целом листе модель путает строки и не
+видит, к какой подгруппе относится кабинет. Вырезанная ячейка решает и то, и
+другое.
 
 Подробности запуска: README.md
 """
@@ -15,58 +23,43 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
-import mimetypes
 import os
 import re
-import shutil
-import subprocess
 import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
+
+import cv2
+
+import schedule_api as api_mod
+import schedule_grid as grid_mod
+import schedule_reader as reader_mod
 
 DEFAULT_BASE_URL = "https://polza.ai/api/v1"
-DEFAULT_MODEL = "openai/gpt-4o"
+DEFAULT_MODEL = "qwen/qwen3-vl-8b-instruct"
 DEFAULT_CLIENTS_URL = "https://app.omsktec.ru/api/schedule/clients"
-DEFAULT_CONTRAST = "1%x2%"
-DEFAULT_RESIZE = 200
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 CLIENTS_TTL = 24 * 3600
 
-# Группа выглядит как «ИСР-42», «ПК-11», «ТЭ-21». Фамилии преподавателей
-# («Абилова Т. Н.») и прочие надписи под этот шаблон не попадают.
+# Группа выглядит как «ИСР-42», «ПК-11», «ТЭ-21».
 GROUP_RE = re.compile(r"^[А-ЯЁA-Z]{1,5}-\d{1,3}$")
 
-IMAGE_EXTS = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".bmp",
-    ".tif",
-    ".tiff",
-    ".heic",
-    ".heif",
-}
-SKIP_DIRS = {".venv", "preprocessed", "out", ".cache", "__pycache__", ".git"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+SKIP_DIRS = {".venv", "preprocessed", "out", ".cache", "__pycache__", ".git", "debug"}
 
 
 # ---------------------------------------------------------------------------
-# .env и настройки окружения
+# .env и мелкие утилиты
 # ---------------------------------------------------------------------------
 
 
 def load_dotenv(path: Path | str = ".env") -> None:
-    """Простой загрузчик .env без внешних зависимостей.
-
-    Уже установленные переменные окружения имеют приоритет.
-    """
+    """Простой загрузчик .env без внешних зависимостей."""
     env_path = Path(path)
     if not env_path.is_file():
         return
@@ -80,110 +73,17 @@ def load_dotenv(path: Path | str = ".env") -> None:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        os.environ.setdefault(key, value)
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 def env_first(*names: str, default: str | None = None) -> str | None:
     for name in names:
-        value = os.getenv(name)
+        value = os.environ.get(name)
         if value:
             return value
     return default
-
-
-# ---------------------------------------------------------------------------
-# Утилиты
-# ---------------------------------------------------------------------------
-
-
-def natural_key(path: Path) -> list[Any]:
-    """Сортировка 1.jpg, 2.jpg, 10.jpg (а не 1, 10, 2)."""
-    return [
-        int(part) if part.isdigit() else part.lower()
-        for part in re.split(r"(\d+)", path.name)
-    ]
-
-
-def clean_text(value: Any) -> str:
-    if value is None:
-        return ""
-    text = str(value).replace("\u00a0", " ").strip()
-    text = re.sub(r"\s+", " ", text)
-    return text
-
-
-def clean_location(value: Any) -> str:
-    """Аккуратно чистит кабинет, не меняя его смысл."""
-    text = clean_text(value)
-    text = re.sub(r"^[\-–—:;,.]+|[\-–—:;,.]+$", "", text).strip()
-    return text
-
-
-def is_false(value: Any) -> bool:
-    if value is False:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() in {"false", "0", "no", "нет"}
-    if isinstance(value, (int, float)):
-        return value == 0
-    return False
-
-
-def parse_confidence(value: Any) -> int:
-    if value is None or value == "":
-        return 0
-    if isinstance(value, str):
-        match = re.search(r"-?\d+(?:[.,]\d+)?", value)
-        if not match:
-            return 0
-        number = float(match.group(0).replace(",", "."))
-    else:
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return 0
-    if 0 < number <= 1:
-        number *= 100
-    return max(0, min(100, int(round(number))))
-
-
-def looks_like_date(value: str) -> bool:
-    value = value.strip()
-    return bool(
-        re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
-        or re.fullmatch(r"\d{1,2}[./]\d{1,2}[./]\d{2,4}", value)
-    )
-
-
-def normalize_date(value: Any) -> str:
-    """Приводит дату к YYYY-MM-DD, если это возможно."""
-    text = clean_text(value)
-    if not text:
-        return ""
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        return text
-    match = re.fullmatch(r"(\d{1,2})[./](\d{1,2})[./](\d{2,4})", text)
-    if match:
-        day, month, year = match.groups()
-        if len(year) == 2:
-            year = "20" + year
-        return f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
-    return text
-
-
-def short_hash(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
-
-
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def log(message: str) -> None:
@@ -195,16 +95,62 @@ def die(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
+def natural_key(path: Path) -> list[Any]:
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
+
+
+def clean_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def looks_like_date(value: str) -> bool:
+    return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()))
+
+
+def normalize_date(value: Any) -> str:
+    text = clean_text(value)
+    if not text:
+        return ""
+    match = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", text)
+    if match:
+        return f"{int(match.group(1)):04d}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+    match = re.search(r"(\d{1,2})[-./](\d{1,2})[-./](\d{2,4})", text)
+    if match:
+        year = int(match.group(3))
+        if year < 100:
+            year += 2000
+        return f"{year:04d}-{int(match.group(2)):02d}-{int(match.group(1)):02d}"
+    return ""
+
+
+def short_hash(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def file_sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
-# Кандидаты групп из API
+# Список групп из API
 # ---------------------------------------------------------------------------
 
 
 def group_canonical(text: str) -> tuple[str, str]:
-    """Канонический вид группы: (буквы, цифры).
-
-    Позволяет сопоставить «42ИСР» и «ИСР-42» — порядок частей не важен.
-    """
+    """Канонический вид группы: (буквы, цифры). «42ИСР» = «ИСР-42»."""
     upper = clean_text(text).upper()
     letters = "".join(ch for ch in upper if ch.isalpha())
     digits = "".join(ch for ch in upper if ch.isdigit())
@@ -212,49 +158,21 @@ def group_canonical(text: str) -> tuple[str, str]:
 
 
 def extract_groups_from_clients(payload: Any) -> list[str]:
-    """Достаёт только группы из ответа API, отсекая преподавателей и прочее."""
     if isinstance(payload, dict):
-        raw = (
-            payload.get("groups")
-            or payload.get("clients")
-            or payload.get("group")
-            or []
-        )
+        raw = payload.get("groups") or payload.get("clients") or payload.get("group") or []
     elif isinstance(payload, list):
         raw = payload
     else:
         raw = []
-
     result: list[str] = []
     for item in raw:
         if isinstance(item, dict):
-            item = (
-                item.get("name")
-                or item.get("group")
-                or item.get("title")
-                or item.get("client")
-                or ""
-            )
+            item = item.get("name") or item.get("group") or item.get("title") or item.get("client") or ""
         text = clean_text(item).upper()
-        if not text:
-            continue
-        # Оставляем только строки вида «ИСР-42», без фамилий и прочего мусора.
-        if GROUP_RE.match(text) and text not in result:
+        if text and GROUP_RE.match(text) and text not in result:
             result.append(text)
     result.sort()
     return result
-
-
-def load_clients_file(path: Path) -> list[str]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        die(f"не удалось прочитать --clients-file: {exc}")
-    groups = extract_groups_from_clients(payload)
-    if not groups:
-        die("в --clients-file нет групп вида «ИСР-42»")
-    log(f"Кандидаты групп: {len(groups)} (из {path})")
-    return groups
 
 
 def fetch_candidate_groups(
@@ -265,7 +183,6 @@ def fetch_candidate_groups(
     refresh: bool = False,
     timeout: float = 30.0,
 ) -> list[str]:
-    """Загружает список групп из API с кэшем; при сбое отдаёт старый кэш."""
     cache_path = cache_dir / f"clients_{short_hash(url)}.json"
     cached: dict[str, Any] | None = None
     if cache_path.is_file():
@@ -281,16 +198,10 @@ def fetch_candidate_groups(
         groups = cached.get("groups")
         if age < ttl and isinstance(groups, list) and groups:
             log(f"Кандидаты групп: {len(groups)} (из кэша)")
-            return [str(group) for group in groups]
+            return [str(g) for g in groups]
 
     try:
-        request = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "parse-cab/0.1",
-            },
-        )
+        request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "parse-cab/0.2"})
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
         groups = extract_groups_from_clients(payload)
@@ -298,1125 +209,676 @@ def fetch_candidate_groups(
             raise ValueError("в ответе API не найдено групп вида «ИСР-42»")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(
-            json.dumps(
-                {"fetched_at": now, "url": url, "groups": groups},
-                ensure_ascii=False,
-                indent=2,
-            ),
+            json.dumps({"fetched_at": now, "url": url, "groups": groups}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         log(f"Кандидаты групп: {len(groups)} (загружено с {url})")
         return groups
-    except Exception as exc:  # noqa: BLE001 - сеть не должна ронять разбор
+    except Exception as exc:
         groups = cached.get("groups") if cached else None
         if isinstance(groups, list) and groups:
             log(f"Не удалось обновить список групп ({exc}); использую кэш")
-            return [str(group) for group in groups]
+            return [str(g) for g in groups]
         log(f"Не удалось получить список групп ({exc}); работаю без кандидатов")
         return []
 
 
-def resolve_group_name(
-    raw: str, candidates: Sequence[str]
-) -> tuple[str, bool]:
-    """Сопоставляет прочитанную метку с кандидатом. Возвращает (имя, найдено)."""
-    text = clean_text(raw).upper().replace(" ", "")
+def load_clients_file(path: Path) -> list[str]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"не удалось прочитать --clients-file: {exc}")
+    groups = extract_groups_from_clients(payload)
+    if not groups:
+        die("в --clients-file нет групп вида «ИСР-42»")
+    log(f"Кандидаты групп: {len(groups)} (из {path})")
+    return groups
+
+
+LATIN_TO_CYRILLIC = str.maketrans(
+    {
+        "A": "А", "B": "В", "E": "Е", "K": "К", "M": "М", "H": "Н",
+        "O": "О", "P": "Р", "C": "С", "T": "Т", "X": "Х", "Y": "У",
+    }
+)
+
+
+def clean_group_label(raw: str) -> str:
+    """Убирает звёздочки, слэши и двойники: латиницу и «З/О» вместо цифр."""
+    text = clean_text(raw).upper().translate(LATIN_TO_CYRILLIC)
+    text = re.sub(r"[^А-ЯЁ0-9]", "", text)
+    text = text.replace("З", "3").replace("О", "0")
+    return text
+
+
+def resolve_group_name(raw: str, candidates: Sequence[str]) -> tuple[str, int]:
+    """Сопоставляет прочитанный код группы с кандидатом.
+
+    На листе код печатают в «листовом» виде: «42ИСР», «111Ю», «123ПК».
+    Кандидаты — «ИСР-42», «Ю-11», «ПК-23». Порядок частей не важен, а лишние
+    ведущие цифры (курс) отбрасываются: «111Ю» -> «Ю-11».
+    """
+    text = clean_group_label(raw)
     if not text:
-        return "", False
+        return "", 0
+
+    letters = "".join(ch for ch in text if ch.isalpha())
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if not digits:
+        return text, 50
+
     for candidate in candidates:
-        if text == candidate.upper():
-            return candidate.upper(), True
-    canonical = group_canonical(text)
-    if canonical[0] or canonical[1]:
+        if clean_group_label(candidate) == text:
+            return candidate.upper(), 96
+
+    if letters:
+        exact = [c for c in candidates if group_canonical(c) == (letters, digits)]
+        if exact:
+            return exact[0].upper(), 92
+
+        # Ведущая цифра курса: «111Ю» -> «11» -> «Ю-11».
+        matches: list[tuple[int, str]] = []
         for candidate in candidates:
-            if group_canonical(candidate) == canonical:
-                return candidate.upper(), True
-    return text, False
-
-
-# ---------------------------------------------------------------------------
-# Препроцессинг ImageMagick
-# ---------------------------------------------------------------------------
-
-
-def find_magick() -> str:
-    for program in ("magick", "convert"):
-        path = shutil.which(program)
-        if path:
-            return path
-    die("не найден ImageMagick (magick/convert). Установите его и повторите запуск.")
-
-
-def run_magick(
-    magick: str, args: Sequence[str], input_path: Path, output_path: Path
-) -> None:
-    command = [magick, str(input_path), *args, str(output_path)]
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode != 0:
-        details = (result.stderr or result.stdout or "").strip()
-        raise RuntimeError(
-            f"ImageMagick не смог обработать {input_path.name}: {details}"
-        )
-
-
-@dataclass
-class PreprocessOptions:
-    resize: int = DEFAULT_RESIZE
-    contrast: str = DEFAULT_CONTRAST
-    hard: bool = False
-    header_crop: bool = True
-    hard_contrast: str = "3%x6%"
-    hard_gamma: str = "0.85"
-
-
-def safe_stem(path: Path) -> str:
-    stem = re.sub(r"[^\w.-]+", "_", path.stem, flags=re.UNICODE)
-    return f"{stem}_{short_hash(str(path.resolve()))}"
-
-
-def preprocess_image(
-    magick: str,
-    image_path: Path,
-    output_dir: Path,
-    options: PreprocessOptions,
-) -> dict[str, Path]:
-    """Создаёт цветной и ч/б варианты с поднятыми уровнями."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    prefix = safe_stem(image_path)
-    variant_paths: dict[str, Path] = {}
-
-    color_path = output_dir / f"{prefix}_color.png"
-    run_magick(
-        magick,
-        [
-            "-auto-orient",
-            "-resize",
-            f"{options.resize}%",
-            "-colorspace",
-            "sRGB",
-            "-contrast-stretch",
-            options.contrast,
-            "-modulate",
-            "100,110",
-            "-unsharp",
-            "0x1+0.6+0.02",
-        ],
-        image_path,
-        color_path,
-    )
-    variant_paths["color"] = color_path
-
-    gray_path = output_dir / f"{prefix}_gray.png"
-    run_magick(
-        magick,
-        [
-            "-auto-orient",
-            "-resize",
-            f"{options.resize}%",
-            "-colorspace",
-            "Gray",
-            "-contrast-stretch",
-            options.contrast,
-            "-unsharp",
-            "0x1+0.8+0.02",
-        ],
-        image_path,
-        gray_path,
-    )
-    variant_paths["gray"] = gray_path
-
-    if options.header_crop:
-        # Увеличенная шапка помогает найти метки групп среди соседних колонок.
-        header_path = output_dir / f"{prefix}_header.png"
-        run_magick(
-            magick,
-            [
-                "-auto-orient",
-                "-resize",
-                f"{options.resize}%",
-                "-crop",
-                "100%x25%+0+0",
-                "+repage",
-                "-colorspace",
-                "Gray",
-                "-contrast-stretch",
-                options.contrast,
-                "-unsharp",
-                "0x1+0.8+0.02",
-            ],
-            image_path,
-            header_path,
-        )
-        variant_paths["header"] = header_path
-
-    if options.hard:
-        hard_path = output_dir / f"{prefix}_hard.png"
-        run_magick(
-            magick,
-            [
-                "-auto-orient",
-                "-resize",
-                f"{options.resize}%",
-                "-colorspace",
-                "Gray",
-                "-contrast-stretch",
-                options.hard_contrast,
-                "-gamma",
-                options.hard_gamma,
-                "-unsharp",
-                "0x1+1.0+0.02",
-            ],
-            image_path,
-            hard_path,
-        )
-        variant_paths["hard"] = hard_path
-
-    return variant_paths
-
-
-# ---------------------------------------------------------------------------
-# Промпт и вызов модели
-# ---------------------------------------------------------------------------
-
-
-SYSTEM_PROMPT = """Ты — очень внимательный OCR-ассистент. Ты распознаёшь фотографии
-расписания занятий. Отвечай только корректным JSON без markdown и пояснений."""
-
-
-def format_candidates(candidates: Sequence[str]) -> str:
-    if not candidates:
-        return "(список недоступен — читай код группы так, как напечатано)"
-    return ", ".join(candidates)
-
-
-def build_user_prompt(
-    target_group: str,
-    date: str,
-    candidates: Sequence[str],
-) -> str:
-    date_hint = date or "(не задана)"
-    if target_group:
-        target = (
-            f"Целевая группа: {target_group}. Нужна ТОЛЬКО её колонка; "
-            "остальные группы не возвращай."
-        )
-    else:
-        target = (
-            "Целевая группа не задана. Верни ВСЕ группы, расписание которых "
-            "видно на листе, — по одному элементу на колонку."
-        )
-
-    return f"""На изображениях — печатное расписание занятий на один день. Лист может содержать
-расписание НЕСКОЛЬКИХ групп, каждая в своей колонке.
-
-Список допустимых групп (кандидатов) из внешней системы:
-{format_candidates(candidates)}
-
-Тебе дают несколько вариантов одной и той же страницы:
-1) цветной вариант с поднятыми уровнями;
-2) ч/б высококонтрастный вариант;
-3) увеличенный фрагмент шапки — используй его, чтобы точнее прочитать метки групп;
-4) иногда дополнительный «жёсткий» вариант для бледных рукописных пометок.
-
-Кабинеты вписаны от руки (ручка или карандаш): они могут быть в правой колонке, рядом
-с предметом, над/под строкой, на полях, с префиксом «каб.», «ауд.», «к.», просто числом
-или числом с буквой. Именно рукописные кабинеты нужно распознать максимально внимательно.
-
-{target}
-
-Верни JSON строго такой структуры:
-{{
-  "date": "YYYY-MM-DD или null",
-  "weekday": "строка или null",
-  "groups": [
-    {{
-      "group": "ИСР-42",
-      "group_confidence": 0,
-      "group_label_seen": "как выглядит метка группы на листе",
-      "lessons": [
-        {{
-          "number": 1,
-          "time": "08:45 - 10:15 или null",
-          "items": [
-            {{
-              "subgroup": "подпись подгруппы или null",
-              "subject": "предмет или null",
-              "type": "лекция/практика/... или null",
-              "teacher": "преподаватель или null",
-              "location": "кабинет как написано, или пустая строка",
-              "raw_location_text": "что именно видно в месте кабинета",
-              "confidence": 0
-            }}
-          ]
-        }}
-      ]
-    }}
-  ],
-  "warnings": ["что вызвало сомнение"]
-}}
-
-Правила:
-1. Сначала прочитай метку группы в шапке каждой колонки. Метка может быть записана
-   как «42ИСР», «ИСР-42», «ИСР 42», «21ИСР» и т.п. Сопоставь её с одним из кандидатов:
-   порядок букв и цифр может отличаться, «42ИСР» = «ИСР-42».
-2. НЕ путай группы с фамилиями преподавателей и другими надписями. Группа — это
-   буквы-цифры без точек, например «ИСР-42», «ПК-11», «ТЭ-21». Фамилии содержат точки
-   и пробелы («Абилова Т. Н.») — это НЕ группа.
-3. Для каждой найденной группы читай только её колонку: предметы, преподавателей,
-   подгруппы и рукописные кабинеты. Не бери данные из соседних колонок.
-4. group — имя группы из списка кандидатов (например «ИСР-42»). Если метка не совпала
-   ни с одним кандидатом, верни то, что видно, и добавь warning.
-5. group_confidence — целое 0–100: насколько уверенно метка на листе соответствует
-   выбранному кандидату. 90–100 — однозначно; 70–89 — вероятно; 40–69 — сомнительно;
-   1–39 — догадка; 0 — метка не читается.
-6. Если колонка группы не читается или её нет на листе — не добавляй её в groups,
-   а при целевой группе верни groups = [] и warning.
-7. Внутри группы найди все строки расписания и сгруппируй их по номеру пары.
-   Если номер пары не виден — определи порядок сверху вниз и пронумеруй с 1.
-8. Несколько строк под одним номером — это подгруппы/параллельные занятия. Каждая
-   строка — отдельный элемент items. Не склеивай строки с разными кабинетами,
-   преподавателями или подписями подгрупп. Сохраняй порядок сверху вниз.
-9. Если у двух подгрупп одинаковый кабинет, но это две разные строки — верни два
-   элемента. Полностью идентичный дубль одной строки без признака подгруппы — один.
-10. Ищи подписи подгрупп: «1 подгруппа», «2 подгруппа», «I/II», «а/б», «ин.яз.» и т.п.
-    Если подписи нет — subgroup = null, но порядок строк всё равно сохраняй.
-11. Кабинет — только рукописная пометка. Не путай его с номером пары, временем,
-    номером группы, количеством человек, датой. Если сомневаешься — снижай confidence.
-12. Внимательно различай похожие символы: 3/8, 1/7, 5/6, 0/6, 9/4, буквы «а», «б», «в».
-13. location — аккуратно очищенный текст, как написано (например, «каб. 305», «412а»,
-    «305/412»). Если кабинет не виден вообще — пустая строка.
-14. confidence — целое 0–100 и относится ТОЛЬКО к чтению кабинета:
-    90–100 — однозначно читается; 70–89 — вероятно; 40–69 — сомнительно;
-    1–39 — догадка; 0 — кабинет отсутствует или не читается.
-15. Не выдумывай. Если кабинет читается частично — дай наиболее вероятное прочтение
-    с низким confidence и добавь предупреждение в warnings.
-16. Игнорируй тени, пальцы, телефон, фон за пределами листа. Учитывай только расписание.
-17. time — как написано на листе. subject/teacher — печатный текст, он помогает привязать
-    рукописный кабинет к нужной строке.
-18. Верни только JSON, без markdown, без комментариев."""
-
-
-def image_data_url(path: Path) -> str:
-    mime = mimetypes.guess_type(path.name)[0] or "image/png"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{encoded}"
-
-
-def extract_json(text: str) -> dict[str, Any]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            raise ValueError("в ответе модели нет JSON-объекта")
-        value = json.loads(text[start : end + 1])
-    if not isinstance(value, dict):
-        raise ValueError("ответ модели — не JSON-объект")
-    return value
-
-
-def create_completion(
-    client: Any,
-    model: str,
-    variants: dict[str, Path],
-    target_group: str,
-    date: str,
-    candidates: Sequence[str],
-) -> str:
-    content: list[dict[str, Any]] = [
-        {
-            "type": "text",
-            "text": build_user_prompt(target_group, date, candidates),
-        }
-    ]
-    for label, path in variants.items():
-        if label == "header":
-            note = (
-                "Фрагмент шапки той же страницы (увеличен). Нужен для чтения "
-                "меток групп; данные пар бери с полного изображения."
-            )
-        else:
-            note = f"Вариант изображения: {label}"
-        content.append({"type": "text", "text": note})
-        content.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": image_data_url(path), "detail": "high"},
-            }
-        )
-
-    request: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": content},
-        ],
-        "temperature": 0,
-        "max_tokens": 8192,
-    }
-
-    try:
-        completion = client.chat.completions.create(
-            **request, response_format={"type": "json_object"}
-        )
-    except Exception as exc:  # noqa: BLE001 - нужен fallback для провайдера
-        message = str(exc).lower()
-        if "response_format" in message or "json_object" in message:
-            log("  провайдер не принял response_format, повторяю без него")
-            completion = client.chat.completions.create(**request)
-        else:
-            raise
-
-    if not completion.choices:
-        raise RuntimeError("модель вернула пустой ответ")
-    text = completion.choices[0].message.content
-    if isinstance(text, list):
-        text = "".join(
-            str(part.get("text", "")) if isinstance(part, dict) else str(part)
-            for part in text
-        )
-    if not text:
-        raise RuntimeError("модель вернула пустой content")
-    return str(text)
-
-
-# ---------------------------------------------------------------------------
-# Кэш ответов
-# ---------------------------------------------------------------------------
-
-
-def cache_key(
-    image_path: Path,
-    model: str,
-    variant_names: Iterable[str],
-    preprocess: PreprocessOptions,
-    target_group: str,
-    date: str,
-    candidates: Sequence[str],
-) -> str:
-    parts = [
-        file_sha256(image_path),
-        model,
-        PROMPT_VERSION,
-        target_group.upper(),
-        date,
-        short_hash("\n".join(candidates)),
-        ",".join(sorted(variant_names)),
-        str(preprocess.resize),
-        preprocess.contrast,
-        str(preprocess.hard),
-        str(preprocess.header_crop),
-        preprocess.hard_contrast,
-        preprocess.hard_gamma,
-    ]
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
-
-
-def read_cache(cache_dir: Path, key: str) -> str | None:
-    path = cache_dir / f"{key}.json"
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        content = data.get("content")
-        return content if isinstance(content, str) else None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def write_cache(
-    cache_dir: Path, key: str, content: str, meta: dict[str, Any]
-) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    path = cache_dir / f"{key}.json"
-    path.write_text(
-        json.dumps(
-            {"content": content, "meta": meta},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-
-# ---------------------------------------------------------------------------
-# Нормализация ответа модели
-# ---------------------------------------------------------------------------
-
-
-def normalize_items(
-    raw_items: Any, raw_lesson: dict[str, Any] | None = None
-) -> list[dict[str, Any]]:
-    if not isinstance(raw_items, list):
-        raw_items = []
-        if raw_lesson is not None and raw_lesson.get("location") is not None:
-            raw_items = [raw_lesson]
-
-    items: list[dict[str, Any]] = []
-    for raw_item in raw_items:
-        if not isinstance(raw_item, dict):
-            continue
-        location = clean_location(
-            raw_item.get("location")
-            or raw_item.get("room")
-            or raw_item.get("cabinet")
-            or ""
-        )
-        confidence = parse_confidence(raw_item.get("confidence"))
-        if not location:
-            confidence = 0
-        subject = clean_text(raw_item.get("subject"))
-        subgroup = clean_text(raw_item.get("subgroup"))
-        if not location and not subject and not subgroup:
-            continue
-        items.append(
-            {
-                "subgroup": subgroup or None,
-                "subject": subject or None,
-                "type": clean_text(raw_item.get("type")) or None,
-                "teacher": clean_text(raw_item.get("teacher")) or None,
-                "location": location,
-                "raw_location_text": clean_text(
-                    raw_item.get("raw_location_text")
-                ),
-                "confidence": confidence,
-            }
-        )
-    return items
-
-
-def normalize_lesson_rows(raw_lessons: Any) -> list[dict[str, Any]]:
-    """Один список строк -> список пар, склеенных по номеру."""
-    if not isinstance(raw_lessons, list):
-        return []
-
-    merged: dict[int, dict[str, Any]] = {}
-    order: list[int] = []
-    auto_number = 0
-
-    for raw_lesson in raw_lessons:
-        if not isinstance(raw_lesson, dict):
-            continue
-
-        raw_number = raw_lesson.get("number")
-        try:
-            number = int(raw_number)
-        except (TypeError, ValueError):
-            auto_number += 1
-            number = auto_number
-
-        items = normalize_items(raw_lesson.get("items"), raw_lesson)
-        if not items:
-            continue
-
-        if number not in merged:
-            merged[number] = {
-                "number": number,
-                "time": clean_text(raw_lesson.get("time")) or None,
-                "items": [],
-            }
-            order.append(number)
-        if not merged[number].get("time"):
-            merged[number]["time"] = clean_text(raw_lesson.get("time")) or None
-        merged[number]["items"].extend(items)
-
-    return [merged[number] for number in sorted(order)]
-
-
-def page_group_entries(parsed: dict[str, Any]) -> list[dict[str, Any]]:
-    """Возвращает группы со страницы, поддерживая новый и старый формат."""
-    groups = parsed.get("groups")
-    if isinstance(groups, list):
-        return [entry for entry in groups if isinstance(entry, dict)]
-
-    # Совместимость со старым ответом, где группа была на верхнем уровне.
-    if "lessons" in parsed:
-        return [
-            {
-                "group": parsed.get("group"),
-                "group_confidence": parsed.get("group_confidence"),
-                "group_label_seen": parsed.get("group_label_seen"),
-                "group_found": parsed.get("group_found", True),
-                "lessons": parsed.get("lessons"),
-            }
-        ]
-    return []
-
-
-def build_group_result(
-    group: str,
-    confidence: int,
-    date: str,
-    lessons: Sequence[dict[str, Any]],
-) -> dict[str, Any]:
-    return {
-        "client_name": group,
-        "client_confidence": confidence,
-        "schedule": {
-            "date": date,
-            "lessons": [
-                {
-                    "number": lesson["number"],
-                    "items": [
-                        {
-                            "location": item["location"],
-                            "confidence": item["confidence"],
-                        }
-                        for item in lesson["items"]
-                    ],
-                }
-                for lesson in lessons
-            ],
-        },
-    }
-
-
-def dedupe_warnings(values: Iterable[str]) -> list[str]:
-    result: list[str] = []
-    for value in values:
-        text = clean_text(value)
-        if text and text not in result:
-            result.append(text)
-    return result
-
-
-def build_group_warnings(
-    group: str,
-    confidence: int,
-    matched: bool,
-    labels: Iterable[str],
-    lessons: Sequence[dict[str, Any]],
-    page_warnings: Iterable[str],
-) -> list[str]:
-    warnings: list[str] = list(page_warnings)
-
-    if confidence and confidence < 70:
-        warnings.append(
-            f"низкая уверенность в группе «{group}»: {confidence}%"
-        )
-    if not matched:
-        seen = ", ".join(sorted(set(labels))) or "—"
-        warnings.append(
-            f"группа «{group}» не найдена среди кандидатов (видно на листе: {seen})"
-        )
-
-    for lesson in lessons:
-        for index, item in enumerate(lesson["items"], start=1):
-            if not item["location"]:
-                warnings.append(
-                    f"группа {group}, пара {lesson['number']}, строка {index}: "
-                    "кабинет не распознан"
-                )
-            elif item["confidence"] < 70:
-                warnings.append(
-                    f"группа {group}, пара {lesson['number']}, строка {index}: "
-                    f"низкая уверенность {item['confidence']}% "
-                    f"({item['raw_location_text'] or item['location']})"
-                )
-    return dedupe_warnings(warnings)
-
-
-def collect_results(
-    processed: Sequence[dict[str, Any]],
-    target_group: str,
-    candidates: Sequence[str],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Собирает итоговые результаты по (дата, группа) из обработанных страниц."""
-    target, _ = resolve_group_name(target_group, candidates) if target_group else ("", False)
-
-    # key -> accumulator
-    accumulators: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
-    # группы, которые встретились, но не подошли под целевую
-    target_seen_on: set[str] = set()
-
-    for page in processed:
-        parsed = page["parsed"]
-        page_date = (
-            normalize_date(page.get("date_hint"))
-            or normalize_date(parsed.get("date"))
-            or "unknown"
-        )
-        raw_page_warnings = parsed.get("warnings")
-        page_warnings = (
-            [clean_text(w) for w in raw_page_warnings]
-            if isinstance(raw_page_warnings, list)
-            else []
-        )
-
-        entries = page_group_entries(parsed)
-        if not entries:
-            entries = [
-                {
-                    "group": target or "",
-                    "group_confidence": 0,
-                    "group_label_seen": "",
-                    "group_found": False,
-                    "lessons": [],
-                }
-            ]
-
-        for entry in entries:
-            label_text = clean_text(
-                entry.get("group") or entry.get("group_label_seen")
-            )
-            resolved, matched = resolve_group_name(label_text, candidates)
-            if not resolved:
+            cand_letters, cand_digits = group_canonical(candidate)
+            if cand_letters != letters or not cand_digits:
                 continue
+            if digits.endswith(cand_digits) and len(digits) - len(cand_digits) <= 1:
+                matches.append((len(cand_digits), candidate))
+        if matches:
+            matches.sort(reverse=True)
+            return matches[0][1].upper(), 88
 
-            if target and resolved.upper() != target.upper():
-                # Не целевая группа — пропускаем (но запоминаем, что видели).
-                target_seen_on.add(label_text)
-                continue
-
-            if is_false(entry.get("group_found")) and not label_text:
-                continue
-
-            key = (page_date, resolved)
-            if key not in accumulators:
-                accumulators[key] = {
-                    "group": resolved,
-                    "date": page_date,
-                    "confidence": 0,
-                    "matched": True,
-                    "labels": set(),
-                    "lessons": {},
-                    "lesson_order": [],
-                    "seen_signatures": set(),
-                    "pages": [],
-                    "warnings": [],
-                }
-                order.append(key)
-
-            acc = accumulators[key]
-            confidence = parse_confidence(entry.get("group_confidence"))
-            acc["confidence"] = max(acc["confidence"], confidence)
-            acc["matched"] = acc["matched"] and matched
-            if label_text:
-                acc["labels"].add(label_text)
-            acc["warnings"].extend(page_warnings)
-
-            if is_false(entry.get("group_found")) and not entry.get("lessons"):
-                acc["warnings"].append(
-                    f"на листе не удалось выделить колонку группы «{resolved}»"
-                )
-                continue
-
-            lessons = normalize_lesson_rows(entry.get("lessons"))
-            signature = hashlib.sha1(
-                json.dumps(
-                    lessons, ensure_ascii=False, sort_keys=True
-                ).encode("utf-8")
-            ).hexdigest()
-            if signature in acc["seen_signatures"]:
-                continue
-            acc["seen_signatures"].add(signature)
-            acc["pages"].append(page)
-
-            for lesson in lessons:
-                number = lesson["number"]
-                if number not in acc["lessons"]:
-                    acc["lessons"][number] = {
-                        "number": number,
-                        "time": lesson.get("time"),
-                        "items": [],
-                    }
-                    acc["lesson_order"].append(number)
-                if not acc["lessons"][number].get("time"):
-                    acc["lessons"][number]["time"] = lesson.get("time")
-                acc["lessons"][number]["items"].extend(lesson["items"])
-
-    # Целевая группа задана, но на листах не найдена — пустой результат с warning.
-    if target and not any(key[1].upper() == target.upper() for key in order):
-        found = ", ".join(sorted(target_seen_on)) or "—"
-        default_date = next(
-            (
-                normalize_date(page.get("date_hint"))
-                for page in processed
-                if normalize_date(page.get("date_hint"))
-            ),
-            "unknown",
-        )
-        key = (default_date, target)
-        accumulators[key] = {
-            "group": target,
-            "date": default_date,
-            "confidence": 0,
-            "matched": False,
-            "labels": set(),
-            "lessons": {},
-            "lesson_order": [],
-            "seen_signatures": set(),
-            "pages": [],
-            "warnings": [
-                f"на листах не найдена колонка группы «{target}» "
-                f"(видно: {found}); кабинеты не извлечены"
-            ],
-        }
-        order.append(key)
-
-    results: list[dict[str, Any]] = []
-    raw_results: list[dict[str, Any]] = []
-
-    order.sort(key=lambda item: (item[0], item[1]))
-    for key in order:
-        acc = accumulators[key]
-        lessons = [
-            acc["lessons"][number] for number in sorted(acc["lesson_order"])
-        ]
-        result = build_group_result(
-            acc["group"], acc["confidence"], acc["date"], lessons
-        )
-        warnings = build_group_warnings(
-            acc["group"],
-            acc["confidence"],
-            acc["matched"],
-            acc["labels"],
-            lessons,
-            acc["warnings"],
-        )
-        results.append(result)
-        raw_results.append(
-            {
-                "group": acc["group"],
-                "group_confidence": acc["confidence"],
-                "date": acc["date"],
-                "warnings": warnings,
-                "images": [
-                    {
-                        "file": page["file"],
-                        "date_hint": page.get("date_hint", ""),
-                        "parsed": page["parsed"],
-                        "raw_response": page["raw_response"],
-                    }
-                    for page in acc["pages"]
-                ],
-            }
-        )
-
-    return results, raw_results
+    if letters:
+        return f"{letters}-{digits}", 75
+    return text, 55
 
 
 # ---------------------------------------------------------------------------
-# Обработка одного изображения
+# Разбор одного листа
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class RuntimeOptions:
-    model: str = DEFAULT_MODEL
-    base_url: str = DEFAULT_BASE_URL
-    api_key: str = ""
-    preprocessed_dir: Path = Path("preprocessed")
-    cache_dir: Path = Path(".cache")
-    no_cache: bool = False
-    preprocess: PreprocessOptions = field(default_factory=PreprocessOptions)
-    timeout: float = 180.0
+class LessonItem:
+    location: str
+    confidence: int
+    subject: str = ""
+    kind: str = ""
+    teacher: str = ""
+    subgroup: str = ""
+    note: str = ""
+    source: str = ""
+
+    def public(self) -> dict[str, Any]:
+        return {"location": self.location, "confidence": self.confidence}
+
+
+@dataclass
+class Lesson:
+    number: int
+    items: list[LessonItem] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GroupResult:
+    client_name: str
+    client_confidence: int
+    raw_label: str
+    lessons: list[Lesson] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _cell_has_ink(grid: grid_mod.Grid, box: tuple[int, int, int, int], threshold: float = 0.006) -> bool:
+    return grid.ink_ratio(*box) > threshold
+
+
+def _has_content(grid: grid_mod.Grid, group: grid_mod.Group, row: grid_mod.Row) -> bool:
+    if group.subject and _cell_has_ink(grid, (group.subject.x0 + 2, row.y0 + 2, group.subject.x1 - 2, row.y1 - 2)):
+        return True
+    if group.aud and _cell_has_ink(grid, (group.aud.x0 + 2, row.y0 + 2, group.aud.x1 - 2, row.y1 - 2), 0.01):
+        return True
+    return False
+
+
+def _aud_has_ink(grid: grid_mod.Grid, group: grid_mod.Group, row: grid_mod.Row) -> bool:
+    if not group.aud:
+        return False
+    return _cell_has_ink(grid, (group.aud.x0 + 2, row.y0 + 2, group.aud.x1 - 2, row.y1 - 2), 0.008)
 
 
 def process_image(
-    client: Any,
-    image_path: Path,
-    target_group: str,
-    date: str,
-    magick: str,
-    options: RuntimeOptions,
+    path: Path,
+    *,
+    reader: reader_mod.VlmReader,
     candidates: Sequence[str],
+    date: str = "",
+    target_group: str = "",
+    debug_dir: Path | None = None,
+    use_api: bool = True,
+    api_url: str = api_mod.DEFAULT_API_URL,
+    cache_dir: Path | None = None,
+    api_ttl: float = api_mod.CACHE_TTL,
+    refresh_api: bool = False,
 ) -> dict[str, Any]:
-    log(f"[{image_path.name}] препроцессинг...")
-    variants = preprocess_image(
-        magick, image_path, options.preprocessed_dir, options.preprocess
-    )
+    image = cv2.imread(str(path))
+    if image is None:
+        raise ValueError(f"не удалось открыть изображение {path}")
 
-    key = cache_key(
-        image_path,
-        options.model,
-        variants.keys(),
-        options.preprocess,
-        target_group,
-        date,
-        candidates,
-    )
-    content = None if options.no_cache else read_cache(options.cache_dir, key)
-    if content is not None:
-        log(f"[{image_path.name}] ответ из кэша")
-    else:
-        log(
-            f"[{image_path.name}] запрос к {options.model} "
-            f"({', '.join(variants.keys())})..."
-        )
-        content = create_completion(
-            client, options.model, variants, target_group, date, candidates
-        )
-        if not options.no_cache:
-            write_cache(
-                options.cache_dir,
-                key,
-                content,
-                {
-                    "file": str(image_path),
-                    "model": options.model,
-                    "target_group": target_group,
-                    "date_hint": date,
-                },
+    started = time.time()
+    grid = grid_mod.detect_grid(image)
+    header_date, labels = reader.read_header(grid)
+    resolved_date = date or normalize_date(header_date) or ""
+
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(debug_dir / f"{path.stem}_grid.png"), grid_mod.draw_debug(grid))
+
+    # Коды групп нужны до запроса к API: по ним забираем расписание.
+    resolved: list[tuple[str, int, str]] = []
+    for index in range(len(grid.groups)):
+        raw_label = labels[index] if index < len(labels) else ""
+        name, confidence = resolve_group_name(raw_label, candidates)
+        resolved.append((name, confidence, raw_label))
+
+    # Пустые коды: модель не разобрала надпись. Просим выбрать из ещё не
+    # занятых кандидатов — с подсказкой это получается почти всегда.
+    if candidates:
+        taken = {name.upper() for name, _, _ in resolved if name}
+        for index, (name, confidence, raw_label) in enumerate(resolved):
+            if name:
+                continue
+            left = [c for c in candidates if c.upper() not in taken]
+            if not left:
+                break
+            fresh = reader.read_label_from_options(grid, grid.groups[index], left)
+            new_name, new_confidence = resolve_group_name(fresh, candidates) if fresh else ("", 0)
+            if new_name and new_name.upper() not in taken:
+                resolved[index] = (new_name, new_confidence, fresh or raw_label)
+                taken.add(new_name.upper())
+
+    # Одинаковые коды на листе (модель прочитала две колонки как одну) —
+    # перечитываем вторую с подсказкой из ещё не занятых кандидатов.
+    if candidates:
+        used: dict[str, int] = {}
+        for index, (name, confidence, raw_label) in enumerate(resolved):
+            if not name:
+                continue
+            key = name
+            if key in used:
+                left = [c for c in candidates if c.upper() not in {n.upper() for n, _, _ in resolved[:index]} and c.upper() not in {n.upper() for n, _, _ in resolved[index+1:]}]
+                fresh = reader.read_label_from_options(grid, grid.groups[index], left) if left else ""
+                new_name, new_confidence = resolve_group_name(fresh, candidates) if fresh else ("", 0)
+                if new_name and new_name.upper() not in {n.upper() for n, _, _ in resolved}:
+                    resolved[index] = (new_name, new_confidence, fresh)
+                    key = new_name
+            used[key] = index
+
+    api_map: dict[str, api_mod.ApiSchedule] = {}
+    if use_api and resolved_date:
+        wanted = [name for name, _, _ in resolved if name and not name.endswith("*")]
+        if wanted:
+            api_map = api_mod.fetch_many(
+                wanted,
+                resolved_date,
+                base_url=api_url,
+                cache_dir=cache_dir,
+                ttl=api_ttl,
+                refresh=refresh_api,
             )
 
-    parsed = extract_json(content)
-    groups = page_group_entries(parsed)
-    log(
-        f"[{image_path.name}] групп на листе: {len(groups)}"
-        + (
-            " (" + ", ".join(clean_text(g.get('group')) for g in groups) + ")"
-            if groups
-            else ""
+    results: list[GroupResult] = []
+    used_names: dict[str, int] = {}
+    for index, group in enumerate(grid.groups):
+        name, confidence, raw_label = resolved[index]
+        duplicate_warning = ""
+        if not name:
+            name = f"колонка-{index + 1}"
+            confidence = 0
+        elif name in used_names:
+            # Два одинаковых кода на одном листе — вторая колонка прочитана неверно.
+            duplicate_warning = f"код «{raw_label}» совпал с колонкой {used_names[name] + 1}"
+            name = f"{name}*"
+            confidence = min(confidence, 40)
+        used_names.setdefault(name, index)
+        if target_group:
+            wanted = group_canonical(target_group)
+            if group_canonical(name) != wanted and group_canonical(raw_label) != wanted:
+                continue
+
+        api_schedule = api_map.get(name) if name else None
+        api_lessons = {
+            lesson.number: lesson.items
+            for lesson in (api_schedule.lessons if api_schedule and api_schedule.ok else [])
+        }
+
+        rows_by_number = {row.number: row for row in grid.rows}
+        lesson_numbers = sorted(set(rows_by_number) | set(api_lessons))
+
+        lessons: list[Lesson] = []
+        group_warnings: list[str] = []
+        if api_schedule is not None and api_schedule.error and use_api:
+            group_warnings.append(f"API: {api_schedule.error}")
+
+        for number in lesson_numbers:
+            row = rows_by_number.get(number)
+            cell = reader_mod.CellRead()
+            api_items_for_row = api_lessons.get(number, [])
+            if row is not None and _has_content(grid, group, row):
+                # Если текст пары уже есть в API, читаем только колонку «Ауд»:
+                # это втрое дешевле и точнее, чем тащить картинку с текстом.
+                cell = reader.read_cell(grid, group, row, aud_only=bool(api_items_for_row))
+            sheet_rooms = [
+                (str(item.get("room", "")), int(item.get("confidence", 88)))
+                for item in cell.items
+                if item.get("room")
+            ]
+            api_items = api_lessons.get(number, [])
+            # API знает, что подгрупп две, а с листа прочитан один кабинет —
+            # пробуем ещё раз на контрастном варианте.
+            if api_items and row is not None and len(sheet_rooms) < len(api_items):
+                retry = reader.read_cell(grid, group, row, mode="contrast", aud_only=True)
+                retry_rooms = [
+                    (str(item.get("room", "")), int(item.get("confidence", 88)))
+                    for item in retry.items
+                    if item.get("room")
+                ]
+                if len(retry_rooms) > len(sheet_rooms):
+                    sheet_rooms = retry_rooms
+
+            items: list[LessonItem] = []
+            if api_items:
+                merged, merge_notes = api_mod.merge_lesson(api_items, sheet_rooms)
+                group_warnings.extend(f"пара {number}: {note}" for note in merge_notes)
+                for position, item in enumerate(merged, start=1):
+                    if not item.location and row is not None and _aud_has_ink(grid, group, row):
+                        item.note = (item.note + "; " if item.note else "") + "кабинет написан, но не прочитан"
+                        item.confidence = min(item.confidence, 20)
+                        group_warnings.append(f"пара {number}: кабинет написан, но не прочитан")
+                    items.append(
+                        LessonItem(
+                            location=item.location,
+                            confidence=item.confidence,
+                            subject=item.title,
+                            kind=item.kind,
+                            teacher=item.teacher,
+                            subgroup=item.subgroup or (str(position) if len(merged) > 1 else ""),
+                            note=item.note,
+                            source=item.source,
+                        )
+                    )
+                if sheet_rooms and len(sheet_rooms) < len(api_items):
+                    group_warnings.append(
+                        f"пара {number}: на листе {len(sheet_rooms)} кабинет(ов), в API {len(api_items)}"
+                    )
+            else:
+                # API не знает эту пару — работает прежнее чтение с листа.
+                for position, item in enumerate(cell.items, start=1):
+                    number_text, subject, kind, teacher = reader_mod.split_subject(str(item.get("text", "")))
+                    location = str(item.get("room", ""))
+                    item_confidence = int(item.get("confidence", 0))
+                    note = str(item.get("note", ""))
+                    if not location and row is not None and _aud_has_ink(grid, group, row):
+                        item_confidence = min(item_confidence, 20)
+                        note = (note + "; " if note else "") + "рукописный кабинет не прочитан"
+                        group_warnings.append(f"пара {number}: кабинет написан, но не прочитан")
+                    items.append(
+                        LessonItem(
+                            location=location,
+                            confidence=item_confidence,
+                            subject=subject,
+                            kind=kind,
+                            teacher=teacher,
+                            subgroup=number_text or (str(position) if len(cell.items) > 1 else ""),
+                            note=note,
+                            source="sheet" if location else "",
+                        )
+                    )
+                if cell.notes and row is not None and cell.items:
+                    group_warnings.append(f"пара {number}: {'; '.join(cell.notes)}")
+
+            items = [item for item in items if item.location or item.subject]
+            if not items:
+                if not api_items and (not use_api or api_schedule is None):
+                    group_warnings.append(f"пара {number}: пустая ячейка")
+                continue
+            lessons.append(Lesson(number=number, items=items))
+
+        if duplicate_warning:
+            group_warnings.append(duplicate_warning)
+
+        results.append(
+            GroupResult(
+                client_name=name,
+                client_confidence=confidence,
+                raw_label=raw_label,
+                lessons=lessons,
+                warnings=group_warnings,
+            )
         )
-    )
 
     return {
-        "file": str(image_path),
-        "date_hint": date,
-        "parsed": parsed,
-        "raw_response": content,
+        "file": str(path),
+        "file_sha": file_sha256(path),
+        "date": resolved_date,
+        "header_date": header_date,
+        "labels": labels,
+        "api": {
+            "used": bool(api_map),
+            "groups": {
+                name: {"error": schedule.error, "last_update": schedule.last_update}
+                for name, schedule in api_map.items()
+            },
+        },
+        "groups": results,
+        "grid": {
+            "skew": round(grid.skew, 2),
+            "rows": [{"number": r.number, "y0": r.y0, "y1": r.y1} for r in grid.rows],
+            "groups": [
+                {
+                    "label_span": list(g.label_span),
+                    "subject": [g.subject.x0, g.subject.x1] if g.subject else None,
+                    "aud": [g.aud.x0, g.aud.x1] if g.aud else None,
+                }
+                for g in grid.groups
+            ],
+            "notes": grid.notes,
+        },
+        "seconds": round(time.time() - started, 1),
     }
 
 
 # ---------------------------------------------------------------------------
-# Сбор изображений и mapping
+# Сборка результата
+# ---------------------------------------------------------------------------
+
+
+def merge_dates(pages: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Склеивает группы с разных листов одной даты."""
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for page in pages:
+        date = page.get("date") or ""
+        for group in page["groups"]:
+            # Колонку без кода нельзя склеивать с такой же с другого листа:
+            # «колонка-1» есть на каждом листе, и это разные группы.
+            name_key = group.client_name
+            if name_key.startswith("колонка-") or name_key.endswith("*"):
+                name_key = f"{name_key}@{Path(page['file']).name}"
+            key = (date, name_key)
+            entry = merged.get(key)
+            if entry is None:
+                entry = {
+                    "client_name": group.client_name,
+                    "client_confidence": group.client_confidence,
+                    "date": date,
+                    "lessons": {},
+                    "warnings": [],
+                    "labels": set(),
+                }
+                merged[key] = entry
+            entry["client_confidence"] = max(entry["client_confidence"], group.client_confidence)
+            entry["labels"].add(group.raw_label)
+            for warning in group.warnings:
+                if warning not in entry["warnings"]:
+                    entry["warnings"].append(warning)
+            for lesson in group.lessons:
+                target = entry["lessons"].setdefault(lesson.number, [])
+                for item in lesson.items:
+                    key = (item.location, item.subject, item.kind, item.teacher, item.subgroup)
+                    if any(
+                        (existing.location, existing.subject, existing.kind, existing.teacher, existing.subgroup) == key
+                        for existing in target
+                    ):
+                        continue
+                    target.append(item)
+    return merged
+
+
+def build_result(pages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    merged = merge_dates(pages)
+    result: list[dict[str, Any]] = []
+    raw_groups: list[dict[str, Any]] = []
+    for (date, name), entry in merged.items():
+        lessons = []
+        raw_lessons = []
+        for number in sorted(entry["lessons"]):
+            items = entry["lessons"][number]
+            lessons.append(
+                {
+                    "number": number,
+                    "items": [item.public() for item in items],
+                }
+            )
+            raw_lessons.append(
+                {
+                    "number": number,
+                    "items": [
+                        {
+                            "location": item.location,
+                            "confidence": item.confidence,
+                            "subject": item.subject,
+                            "kind": item.kind,
+                            "teacher": item.teacher,
+                            "subgroup": item.subgroup,
+                            "note": item.note,
+                            "source": item.source,
+                        }
+                        for item in items
+                    ],
+                }
+            )
+        result.append(
+            {
+                "client_name": name,
+                "client_confidence": entry["client_confidence"],
+                "schedule": {"date": date, "lessons": lessons},
+            }
+        )
+        raw_groups.append(
+            {
+                "client_name": name,
+                "labels": sorted(label for label in entry["labels"] if label),
+                "client_confidence": entry["client_confidence"],
+                "date": date,
+                "lessons": raw_lessons,
+                "warnings": entry["warnings"],
+            }
+        )
+    result.sort(key=lambda item: (item["schedule"]["date"], item["client_name"]))
+    raw_groups.sort(key=lambda item: (item["date"], item["client_name"]))
+    return result, raw_groups
+
+
+def collect_warnings(pages: list[dict[str, Any]]) -> list[str]:
+    warnings: list[str] = []
+    for page in pages:
+        for group in page["groups"]:
+            for warning in group.warnings:
+                text = f"{Path(page['file']).name}: {group.client_name}: {warning}"
+                if text not in warnings:
+                    warnings.append(text)
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# Пакетный разбор и API
 # ---------------------------------------------------------------------------
 
 
 def collect_images(paths: Sequence[str], input_dir: Path) -> list[Path]:
-    result: list[Path] = []
-    seen: set[Path] = set()
-
+    images: list[Path] = []
     for raw in paths:
         path = Path(raw)
-        if not path.is_file():
-            die(f"файл не найден: {raw}")
-        if path.suffix.lower() in IMAGE_EXTS and path.resolve() not in seen:
-            result.append(path)
-            seen.add(path.resolve())
-
-    # Если файлы переданы явно — не подмешиваем всё содержимое папки.
-    if not paths and input_dir:
-        if not input_dir.is_dir():
-            die(f"папка не найдена: {input_dir}")
-        for path in input_dir.iterdir():
-            if (
-                path.is_file()
-                and path.suffix.lower() in IMAGE_EXTS
-                and path.parent.name not in SKIP_DIRS
-                and path.resolve() not in seen
-            ):
-                result.append(path)
-                seen.add(path.resolve())
-
-    result.sort(key=natural_key)
-    if not result:
-        die(
-            f"в {input_dir} не найдено изображений "
-            f"({', '.join(sorted(IMAGE_EXTS))})"
-        )
-    return result
+        if path.is_dir():
+            for child in sorted(path.iterdir(), key=natural_key):
+                if child.suffix.lower() in IMAGE_EXTS:
+                    images.append(child)
+        elif path.is_file():
+            images.append(path)
+    if not images and input_dir.is_dir():
+        for child in sorted(input_dir.iterdir(), key=natural_key):
+            if child.suffix.lower() in IMAGE_EXTS and child.parent.name not in SKIP_DIRS:
+                images.append(child)
+    unique: list[Path] = []
+    seen = set()
+    for path in images:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(path)
+    return unique
 
 
-def resolve_mapping_path(
-    name: str, mapping_dir: Path, input_dir: Path
-) -> Path:
-    path = Path(name)
-    if path.is_absolute():
-        return path
-    for base in (mapping_dir, input_dir):
-        candidate = base / path
-        if candidate.is_file():
-            return candidate
-    return input_dir / path
-
-
-def load_mapping(
-    mapping_path: Path, input_dir: Path
-) -> list[tuple[Path, str]]:
-    if not mapping_path.is_file():
-        die(f"mapping не найден: {mapping_path}")
+def load_mapping(path: Path) -> dict[str, str]:
     try:
-        data = json.loads(mapping_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        die(f"mapping — некорректный JSON: {exc}")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"не удалось прочитать --mapping: {exc}")
+    mapping: dict[str, str] = {}
 
-    mapping_dir = mapping_path.parent
-    entries: list[tuple[Path, str]] = []
+    def add(file_name: str, date_value: Any) -> None:
+        file_name = clean_text(file_name)
+        date_text = normalize_date(date_value)
+        if file_name and date_text:
+            mapping[file_name] = date_text
 
-    def add(file_name: str, date_value: str) -> None:
-        entries.append(
-            (
-                resolve_mapping_path(file_name, mapping_dir, input_dir),
-                normalize_date(date_value),
-            )
-        )
-
-    if isinstance(data, list):
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            file_name = (
-                item.get("file") or item.get("image") or item.get("path")
-            )
-            date_value = item.get("date")
-            if file_name and date_value:
-                add(str(file_name), str(date_value))
-    elif isinstance(data, dict):
-        # Вариант 1: {"1.jpg": "2026-12-11"}
-        if all(
-            isinstance(v, str) and looks_like_date(v) for v in data.values()
-        ):
-            for file_name, date_value in data.items():
-                add(str(file_name), str(date_value))
-        # Вариант 2: {"2026-12-11": "1.jpg"} или {"2026-12-11": ["1.jpg"]}
-        elif all(looks_like_date(str(k)) for k in data.keys()):
-            for date_value, files in data.items():
-                if isinstance(files, str):
-                    files = [files]
-                if isinstance(files, list):
-                    for file_name in files:
-                        add(str(file_name), str(date_value))
-        else:
-            die(
-                "непонятный mapping. Ожидается {\"file.jpg\": \"2026-12-11\"} "
-                "или {\"2026-12-11\": \"file.jpg\"}"
-            )
-    else:
-        die("mapping должен быть объектом или массивом")
-
-    if not entries:
-        die("в mapping нет ни одной пары файл/дата")
-    for path, _ in entries:
-        if not path.is_file():
-            die(f"изображение из mapping не найдено: {path}")
-    entries.sort(key=lambda pair: (pair[1], natural_key(pair[0])))
-    return entries
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if isinstance(value, str) and looks_like_date(value):
+                add(key, value)
+            elif isinstance(value, list):
+                for file_name in value:
+                    add(file_name, key)
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                add(item.get("file", ""), item.get("date", ""))
+    if not mapping:
+        die("в --mapping не нашлось пар «файл — дата»")
+    return mapping
 
 
-def resolve_candidates(
-    *,
-    clients_file: Path | None,
-    clients_url: str,
-    cache_dir: Path,
-    refresh: bool,
-    no_clients: bool,
-) -> list[str]:
-    if no_clients:
-        log("Кандидаты групп отключены (--no-clients)")
-        return []
-    if clients_file:
-        return load_clients_file(clients_file)
-    if not clients_url:
-        return []
-    return fetch_candidate_groups(
-        clients_url, cache_dir, refresh=refresh
+def make_reader(args: argparse.Namespace) -> reader_mod.VlmReader:
+    api_key = args.api_key or env_first("POLZA_AI_API_KEY", "POLZA_AI_KEY")
+    if not api_key:
+        die("не задан API-ключ: укажите POLZA_AI_API_KEY в .env или --api-key")
+    model = args.model or env_first("POLZA_AI_MODEL", default=DEFAULT_MODEL)
+    base_url = args.base_url or env_first("POLZA_AI_BASE_URL", default=DEFAULT_BASE_URL)
+    fallbacks = [name.strip() for name in (args.fallback_models or env_first("POLZA_AI_FALLBACK", default="") or "").split(",") if name.strip()]
+    use_cache = not args.no_cache
+    return reader_mod.VlmReader(
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        cache_dir=args.cache_dir,
+        use_cache=use_cache,
+        verbose=not args.quiet,
+        fallback_models=fallbacks,
     )
-
-
-# ---------------------------------------------------------------------------
-# Публичная функция для вызова из кода (VK-колбэк)
-# ---------------------------------------------------------------------------
 
 
 def parse_schedule_images(
-    images: Sequence[str | Path],
-    group: str = "",
-    date: str = "",
+    paths: Sequence[str],
     *,
-    model: str | None = None,
-    api_key: str | None = None,
-    base_url: str | None = None,
-    clients_url: str | None = None,
+    date: str = "",
+    group: str = "",
     clients: Sequence[str] | None = None,
-    no_clients: bool = False,
-    refresh_clients: bool = False,
-    preprocessed_dir: str | Path = "preprocessed",
-    cache_dir: str | Path = ".cache",
-    no_cache: bool = False,
-    hard: bool = False,
+    model: str = "",
+    api_key: str = "",
+    base_url: str = "",
+    cache_dir: Path | str = ".cache",
+    concurrency: int = 4,
+    debug_dir: Path | str | None = None,
+    quiet: bool = True,
+    use_api: bool = True,
+    api_url: str = api_mod.DEFAULT_API_URL,
 ) -> dict[str, Any]:
-    """Распознаёт один или несколько снимков расписания.
-
-    Если ``group`` не задан, модель сама находит все группы на листе и
-    сопоставляет их со списком кандидатов. Возвращает dict с ключами
-    ``result`` (массив как в ожидаемом.json) и ``raw`` (отладка).
-    """
+    """Разбирает фотографии и возвращает {'result': [...], 'raw': {...}}."""
     load_dotenv()
-    key = api_key or env_first(
-        "POLZA_AI_API_KEY", "POLZA_API_KEY", "OPENAI_API_KEY", default=""
-    )
+    key = api_key or env_first("POLZA_AI_API_KEY", "POLZA_AI_KEY")
     if not key:
-        die(
-            "не задан API-ключ. Добавьте POLZA_AI_API_KEY в .env "
-            "или передайте api_key"
-        )
-    resolved_model = model or env_first(
-        "POLZA_AI_MODEL", "POLZA_MODEL_ID", "MODEL_ID", "OPENAI_MODEL",
-        default=DEFAULT_MODEL,
-    )
-    resolved_base_url = base_url or env_first(
-        "POLZA_AI_BASE_URL", "POLZA_BASE_URL", "OPENAI_BASE_URL",
-        default=DEFAULT_BASE_URL,
-    )
-    resolved_clients_url = clients_url or env_first(
-        "SCHEDULE_CLIENTS_URL", "CLIENTS_URL", default=DEFAULT_CLIENTS_URL
-    )
-
-    cache_path = Path(cache_dir)
-    if clients is not None:
-        candidate_groups = [
-            clean_text(g).upper() for g in clients if clean_text(g)
-        ]
-    else:
-        candidate_groups = resolve_candidates(
-            clients_file=None,
-            clients_url=resolved_clients_url or "",
-            cache_dir=cache_path,
-            refresh=refresh_clients,
-            no_clients=no_clients,
-        )
-
-    magick = find_magick()
-    from openai import OpenAI
-
-    client = OpenAI(
-        base_url=resolved_base_url,
+        raise RuntimeError("не задан API-ключ (POLZA_AI_API_KEY)")
+    reader = reader_mod.VlmReader(
         api_key=key,
-        timeout=180.0,
-        max_retries=3,
+        model=model or env_first("POLZA_AI_MODEL", default=DEFAULT_MODEL),
+        base_url=base_url or env_first("POLZA_AI_BASE_URL", default=DEFAULT_BASE_URL),
+        cache_dir=Path(cache_dir),
+        use_cache=True,
+        verbose=not quiet,
     )
-    options = RuntimeOptions(
-        model=resolved_model or DEFAULT_MODEL,
-        base_url=resolved_base_url or DEFAULT_BASE_URL,
-        api_key=key,
-        preprocessed_dir=Path(preprocessed_dir),
-        cache_dir=cache_path,
-        no_cache=no_cache,
-        preprocess=PreprocessOptions(hard=hard),
+    candidates = list(clients or [])
+    image_paths = [Path(p) for p in paths]
+    pages = _process_pages(
+        image_paths,
+        mapping={},
+        fallback_date=normalize_date(date),
+        reader=reader,
+        candidates=candidates,
+        target_group=group,
+        debug_dir=Path(debug_dir) if debug_dir else None,
+        concurrency=concurrency,
+        use_api=use_api,
+        api_url=api_url,
+        cache_dir=Path(cache_dir),
     )
+    result, raw_groups = build_result(pages)
+    return {
+        "result": result,
+        "raw": {"pages": [p["file"] for p in pages], "groups": raw_groups, "warnings": collect_warnings(pages)},
+    }
 
-    processed = [
-        process_image(
-            client,
-            Path(image),
-            group,
-            date,
-            magick,
-            options,
-            candidate_groups,
+
+def _process_pages(
+    images: Sequence[Path],
+    *,
+    mapping: dict[str, str],
+    fallback_date: str,
+    reader: reader_mod.VlmReader,
+    candidates: Sequence[str],
+    target_group: str,
+    debug_dir: Path | None,
+    concurrency: int,
+    use_api: bool = True,
+    api_url: str = api_mod.DEFAULT_API_URL,
+    cache_dir: Path | None = None,
+    api_ttl: float = api_mod.CACHE_TTL,
+    refresh_api: bool = False,
+) -> list[dict[str, Any]]:
+    pages: list[dict[str, Any]] = []
+    workers = max(1, min(concurrency, len(images) or 1))
+
+    def job(path: Path) -> dict[str, Any]:
+        date = mapping.get(path.name, "") or mapping.get(path.stem, "") or fallback_date
+        return process_image(
+            path,
+            reader=reader,
+            candidates=candidates,
+            date=date,
+            target_group=target_group,
+            debug_dir=debug_dir,
+            use_api=use_api,
+            api_url=api_url,
+            cache_dir=cache_dir,
+            api_ttl=api_ttl,
+            refresh_api=refresh_api,
         )
-        for image in images
-    ]
-    results, raw_results = collect_results(processed, group, candidate_groups)
-    return {"result": results, "raw": raw_results}
+
+    if workers == 1:
+        for path in images:
+            pages.append(job(path))
+        return pages
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(job, path): path for path in images}
+        for future in as_completed(futures):
+            path = futures[future]
+            try:
+                pages.append(future.result())
+            except Exception as exc:
+                log(f"{path.name}: {exc}")
+    pages.sort(key=lambda page: page["file"])
+    return pages
 
 
 # ---------------------------------------------------------------------------
@@ -1426,379 +888,161 @@ def parse_schedule_images(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=(
-            "Распознавание расписания занятий с фотографий: поднимает уровни, "
-            "сам находит группы на листе и читает рукописные кабинеты через Polza.ai."
-        ),
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument(
-        "images",
-        nargs="*",
-        help="изображения (если не указаны — берутся из --input-dir)",
-    )
-    parser.add_argument(
-        "-i",
-        "--input-dir",
-        type=Path,
-        default=Path("."),
-        help="папка с изображениями",
-    )
-    parser.add_argument(
-        "-g",
-        "--group",
-        default="",
-        help=(
-            "целевая группа (необязательно); если не задана — модель сама "
-            "находит все группы на листе"
+        description="Распознавание расписания занятий по фотографиям (табличный пайплайн)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Примеры:\n"
+            "  python parse_schedule.py --date 2026-12-11 1.jpg -o result.json\n"
+            "  python parse_schedule.py --mapping mapping.json --input-dir . --out-dir out\n"
+            "  python parse_schedule.py --group ИСР-42 2.jpg --stdout\n"
         ),
     )
-    parser.add_argument(
-        "-d",
-        "--date",
-        default="",
-        help="дата дня в формате YYYY-MM-DD или DD.MM.YYYY",
-    )
-    parser.add_argument(
-        "--mapping",
-        type=Path,
-        help="JSON-файл сопоставления файл→дата для пакетного режима",
-    )
-    parser.add_argument(
-        "--infer-date",
-        action="store_true",
-        help="если дата не задана — попробовать прочитать её с листа",
-    )
-    parser.add_argument(
-        "-o",
-        "--out",
-        type=Path,
-        default=Path("result.json"),
-        help="файл результата (JSON-массив по группам)",
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=Path("out"),
-        help="папка для разбивки по датам, если дат несколько",
-    )
-    parser.add_argument(
-        "--raw-out",
-        type=Path,
-        default=None,
-        help="файл с полным ответом модели (по умолчанию рядом с результатом)",
-    )
-    parser.add_argument(
-        "--stdout",
-        action="store_true",
-        help="также вывести результат в stdout",
-    )
-    parser.add_argument(
-        "--preprocess-only",
-        action="store_true",
-        help="только улучшить изображения и выйти",
-    )
-    parser.add_argument(
-        "--hard",
-        action="store_true",
-        help="добавить более жёсткий вариант для бледных пометок",
-    )
-    parser.add_argument(
-        "--no-header-crop",
-        action="store_true",
-        help="не отправлять отдельный увеличенный фрагмент шапки",
-    )
-    parser.add_argument(
-        "--contrast",
-        default=DEFAULT_CONTRAST,
-        help="параметры -contrast-stretch для ImageMagick",
-    )
-    parser.add_argument(
-        "--resize",
-        type=int,
-        default=DEFAULT_RESIZE,
-        help="масштаб в процентах",
-    )
-    parser.add_argument(
-        "--preprocessed-dir",
-        type=Path,
-        default=Path("preprocessed"),
-        help="куда складывать улучшенные изображения",
-    )
-    parser.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=Path(".cache"),
-        help="кэш ответов модели и списка групп",
-    )
-    parser.add_argument(
-        "--no-cache",
-        action="store_true",
-        help="не читать и не писать кэш ответов модели",
-    )
-    parser.add_argument(
-        "--clients-url",
-        default=None,
-        help=(
-            "API со списком групп "
-            f"(по умолчанию {DEFAULT_CLIENTS_URL} или env SCHEDULE_CLIENTS_URL)"
-        ),
-    )
-    parser.add_argument(
-        "--clients-file",
-        type=Path,
-        default=None,
-        help="локальный JSON со списком групп (вместо запроса к API)",
-    )
-    parser.add_argument(
-        "--no-clients",
-        action="store_true",
-        help="не запрашивать список групп, читать метки групп с листа",
-    )
-    parser.add_argument(
-        "--refresh-clients",
-        action="store_true",
-        help="принудительно обновить список групп из API",
-    )
-    parser.add_argument(
-        "--model",
-        default=None,
-        help="ID модели (по умолчанию из .env или openai/gpt-4o)",
-    )
-    parser.add_argument(
-        "--api-key",
-        default=None,
-        help="API-ключ (по умолчанию из .env)",
-    )
-    parser.add_argument(
-        "--base-url",
-        default=None,
-        help="base_url OpenAI-совместимого API",
-    )
-    parser.add_argument(
-        "--concurrency",
-        type=int,
-        default=1,
-        help="сколько изображений обрабатывать параллельно",
-    )
+    parser.add_argument("images", nargs="*", help="фотографии расписания")
+    parser.add_argument("--date", default="", help="дата в формате ГГГГ-ММ-ДД")
+    parser.add_argument("--group", default="", help="оставить только эту группу")
+    parser.add_argument("--mapping", default="", help="JSON: файл -> дата")
+    parser.add_argument("--input-dir", default=".", help="папка с фотографиями")
+    parser.add_argument("--out-dir", default="", help="куда положить разбивку по дням")
+    parser.add_argument("-o", "--out", default="result.json", help="итоговый JSON")
+    parser.add_argument("--raw-out", default="result_raw.json", help="отладочный JSON")
+    parser.add_argument("--stdout", action="store_true", help="напечатать результат")
+    parser.add_argument("--api-key", default="", help="ключ Polza.ai (или POLZA_AI_API_KEY)")
+    parser.add_argument("--model", default="", help="ID модели (по умолчанию POLZA_AI_MODEL)")
+    parser.add_argument("--fallback-models", default="", help="запасные модели через запятую, если основная недоступна")
+    parser.add_argument("--base-url", default="", help="базовый URL OpenAI-совместимого API")
+    parser.add_argument("--clients-url", default=DEFAULT_CLIENTS_URL, help="API со списком групп")
+    parser.add_argument("--clients-file", default="", help="локальный JSON со списком групп")
+    parser.add_argument("--no-clients", action="store_true", help="не запрашивать список групп")
+    parser.add_argument("--refresh-clients", action="store_true", help="обновить список групп")
+    parser.add_argument("--cache-dir", default=".cache", help="папка кэша ответов модели и API")
+    parser.add_argument("--no-api", action="store_true", help="не брать предметы из электронного расписания")
+    parser.add_argument("--api-url", default=api_mod.DEFAULT_API_URL, help="API электронного расписания")
+    parser.add_argument("--api-ttl", type=float, default=api_mod.CACHE_TTL, help="сколько секунд держать кэш API")
+    parser.add_argument("--refresh-api", action="store_true", help="обновить кэш API")
+    parser.add_argument("--no-cache", action="store_true", help="игнорировать кэш")
+    parser.add_argument("--concurrency", type=int, default=3, help="сколько листов обрабатывать параллельно")
+    parser.add_argument("--debug-dir", default="", help="куда сохранить картинки с найденной сеткой")
+    parser.add_argument("--preprocess-only", action="store_true", help="только найти сетку и сохранить картинки")
+    parser.add_argument("--quiet", action="store_true", help="меньше сообщений")
     return parser
 
 
-def write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
-
-def log_results(
-    results: Sequence[dict[str, Any]],
-    raw_results: Sequence[dict[str, Any]],
-) -> None:
-    warnings_by_group = {
-        (raw["date"], raw["group"]): raw["warnings"] for raw in raw_results
-    }
-    for result in results:
-        date = result["schedule"]["date"]
-        group = result["client_name"]
-        lessons = result["schedule"]["lessons"]
-        rooms = sum(len(lesson["items"]) for lesson in lessons)
-        low = sum(
-            1
-            for lesson in lessons
-            for item in lesson["items"]
-            if item["location"] and item["confidence"] < 70
-        )
-        missing = sum(
-            1
-            for lesson in lessons
-            for item in lesson["items"]
-            if not item["location"]
-        )
-        log(
-            f"{date} · {group} (уверенность группы "
-            f"{result['client_confidence']}%): пар {len(lessons)}, "
-            f"кабинетов {rooms}, низкая уверенность {low}, пустых {missing}"
-        )
-        for warning in warnings_by_group.get((date, group), []):
-            log(f"  ! {warning}")
-
-
 def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
     load_dotenv()
-    args = build_parser().parse_args(argv)
 
-    input_dir = args.input_dir
-    if args.mapping and args.date:
-        die("нельзя одновременно указывать --mapping и --date")
-    if args.concurrency < 1:
-        die("--concurrency должен быть >= 1")
+    cache_dir = Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
-    preprocess_options = PreprocessOptions(
-        resize=args.resize,
-        contrast=args.contrast,
-        hard=args.hard,
-        header_crop=not args.no_header_crop,
-    )
-    magick = find_magick()
+    images = collect_images(args.images, Path(args.input_dir))
+    if not images:
+        die("не найдено ни одной фотографии")
 
-    # Режим только препроцессинга
     if args.preprocess_only:
-        if args.mapping:
-            entries = load_mapping(args.mapping, input_dir)
-            images = [path for path, _ in entries]
-        else:
-            images = collect_images(args.images, input_dir)
-        for image in images:
-            log(f"[{image.name}] улучшаю...")
-            preprocess_image(
-                magick, image, args.preprocessed_dir, preprocess_options
-            )
-        log(
-            f"Готово. Улучшенные изображения: {args.preprocessed_dir.resolve()}"
-        )
+        out = Path(args.debug_dir or "debug")
+        out.mkdir(parents=True, exist_ok=True)
+        for path in images:
+            image = cv2.imread(str(path))
+            if image is None:
+                log(f"{path.name}: не читается")
+                continue
+            try:
+                grid = grid_mod.detect_grid(image)
+            except ValueError as exc:
+                log(f"{path.name}: {exc}")
+                continue
+            cv2.imwrite(str(out / f"{path.stem}_grid.png"), grid_mod.draw_debug(grid))
+            log(f"{path.name}: лист выпрямлен, сетка сохранена в {out / (path.stem + '_grid.png')}")
         return 0
 
-    api_key = args.api_key or env_first(
-        "POLZA_AI_API_KEY", "POLZA_API_KEY", "OPENAI_API_KEY", default=""
-    )
-    if not api_key:
-        die(
-            "не задан API-ключ. Добавьте POLZA_AI_API_KEY в .env "
-            "или передайте --api-key"
-        )
-    model = args.model or env_first(
-        "POLZA_AI_MODEL", "POLZA_MODEL_ID", "MODEL_ID", "OPENAI_MODEL",
-        default=DEFAULT_MODEL,
-    )
-    base_url = args.base_url or env_first(
-        "POLZA_AI_BASE_URL", "POLZA_BASE_URL", "OPENAI_BASE_URL",
-        default=DEFAULT_BASE_URL,
-    )
-    clients_url = args.clients_url or env_first(
-        "SCHEDULE_CLIENTS_URL", "CLIENTS_URL", default=DEFAULT_CLIENTS_URL
-    )
-
-    candidate_groups = resolve_candidates(
-        clients_file=args.clients_file,
-        clients_url=clients_url or "",
-        cache_dir=args.cache_dir,
-        refresh=args.refresh_clients,
-        no_clients=args.no_clients,
-    )
-
-    if args.group:
-        log(
-            f"Целевая группа: {args.group} "
-            "(остальные группы с листа будут проигнорированы)"
-        )
+    if args.no_clients:
+        candidates: list[str] = []
+    elif args.clients_file:
+        candidates = load_clients_file(Path(args.clients_file))
     else:
-        log("Целевая группа не задана: модель найдёт все группы на листах")
+        candidates = fetch_candidate_groups(args.clients_url, cache_dir, refresh=args.refresh_clients)
 
+    mapping: dict[str, str] = {}
     if args.mapping:
-        entries = load_mapping(args.mapping, input_dir)
-    else:
-        images = collect_images(args.images, input_dir)
-        if args.date:
-            entries = [(image, normalize_date(args.date)) for image in images]
-        elif args.infer_date:
-            entries = [(image, "") for image in images]
-        else:
-            die(
-                "не задана дата. Укажите --date, --mapping, --infer-date "
-                "или вызовите parse_schedule_images() из кода"
+        mapping = load_mapping(Path(args.mapping))
+
+    reader = make_reader(args)
+    pages = _process_pages(
+        images,
+        mapping=mapping,
+        fallback_date=normalize_date(args.date),
+        reader=reader,
+        candidates=candidates,
+        target_group=args.group,
+        debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+        concurrency=args.concurrency,
+        use_api=not args.no_api,
+        api_url=args.api_url,
+        cache_dir=cache_dir,
+        api_ttl=args.api_ttl,
+        refresh_api=args.refresh_api,
+    )
+    if not pages:
+        die("ни один лист не удалось разобрать")
+
+    result, raw_groups = build_result(pages)
+    warnings = collect_warnings(pages)
+    raw_payload = {
+        "model": reader.model,
+        "fallback_models": reader.fallback_models,
+        "models_used": sorted(reader.used_models),
+        "prompt_version": PROMPT_VERSION,
+        "api": [page.get("api") for page in pages],
+        "calls": reader.calls,
+        "cache_hits": reader.cache_hits,
+        "cost_rub": round(reader.cost_rub, 2),
+        "pages": [
+            {
+                "file": page["file"],
+                "date": page["date"],
+                "header_date": page["header_date"],
+                "labels": page["labels"],
+                "seconds": page["seconds"],
+                "grid": page["grid"],
+            }
+            for page in pages
+        ],
+        "groups": raw_groups,
+        "warnings": warnings,
+    }
+
+    write_json(Path(args.out), result)
+    write_json(Path(args.raw_out), raw_payload)
+
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dates = sorted({item["schedule"]["date"] for item in result if item["schedule"]["date"]})
+        for date in dates:
+            day = [item for item in result if item["schedule"]["date"] == date]
+            write_json(out_dir / f"{date}.json", day)
+            write_json(
+                out_dir / f"{date}_raw.json",
+                {
+                    "groups": [g for g in raw_groups if g["date"] == date],
+                    "warnings": [w for w in warnings if True],
+                },
             )
-
-    from openai import OpenAI
-
-    client = OpenAI(
-        base_url=base_url,
-        api_key=api_key,
-        timeout=180.0,
-        max_retries=3,
-    )
-    options = RuntimeOptions(
-        model=model or DEFAULT_MODEL,
-        base_url=base_url or DEFAULT_BASE_URL,
-        api_key=api_key,
-        preprocessed_dir=args.preprocessed_dir,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-        preprocess=preprocess_options,
-    )
+        write_json(out_dir / "all.json", result)
 
     log(
-        f"Модель: {options.model}; изображений: {len(entries)}; "
-        f"параллельно: {args.concurrency}"
+        f"Готово: {len(images)} лист(ов), групп: {len(result)}, "
+        f"запросов: {reader.calls}, из кэша: {reader.cache_hits}, "
+        f"стоимость: {reader.cost_rub:.2f} ₽"
     )
-
-    def task(entry: tuple[Path, str]) -> dict[str, Any]:
-        image, date = entry
-        return process_image(
-            client,
-            image,
-            args.group,
-            date,
-            magick,
-            options,
-            candidate_groups,
-        )
-
-    processed: list[dict[str, Any]] = []
-    if args.concurrency == 1:
-        for entry in entries:
-            processed.append(task(entry))
-    else:
-        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-            futures = {pool.submit(task, entry): entry for entry in entries}
-            for future in as_completed(futures):
-                processed.append(future.result())
-
-    processed.sort(key=lambda item: natural_key(Path(item["file"])))
-
-    results, raw_results = collect_results(
-        processed, args.group, candidate_groups
-    )
-
-    # Основной результат — всегда JSON-массив (как в ожидаемом.json).
-    write_json(args.out, results)
-    raw_path = args.raw_out or args.out.with_name(
-        f"{args.out.stem}_raw.json"
-    )
-    write_json(raw_path, raw_results)
-    log(f"Результат: {args.out.resolve()}")
-    log(f"Отладочный ответ: {raw_path.resolve()}")
-
-    # Если дат несколько — дополнительно разложим по файлам.
-    dates = sorted({result["schedule"]["date"] for result in results})
-    if len(dates) > 1:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        for date in dates:
-            date_results = [
-                result
-                for result in results
-                if result["schedule"]["date"] == date
-            ]
-            date_raw = [
-                raw for raw in raw_results if raw["date"] == date
-            ]
-            write_json(args.out_dir / f"{date}.json", date_results)
-            write_json(args.out_dir / f"{date}_raw.json", date_raw)
-        write_json(args.out_dir / "all.json", results)
-        write_json(args.out_dir / "all_raw.json", raw_results)
-        log(f"Разбивка по датам: {args.out_dir.resolve()}")
-
-    log_results(results, raw_results)
+    for warning in warnings:
+        log(f"  ! {warning}")
 
     if args.stdout:
-        print(json.dumps(results, ensure_ascii=False, indent=2))
-
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except KeyboardInterrupt:
-        log("Прервано пользователем")
-        raise SystemExit(130)
+    raise SystemExit(main())
