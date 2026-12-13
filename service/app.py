@@ -13,18 +13,20 @@
     GET  /jobs                       — список заданий
     GET  /jobs/{id}                  — статус и прогресс
     GET  /jobs/{id}/result           — результат в формате ожидаемого JSON
-    GET  /jobs/{id}/flat             — плоский список для загрузки в базу
+    GET  /jobs/{id}/flat             — плоский список для загрузки в базу (строка = кабинет одной подгруппы)
     DELETE /jobs/{id}                — удалить задание и его файлы
     GET  /groups                     — список групп из электронного расписания
 
-Доступ: если задан SERVICE_API_KEY, все запросы (кроме /health) требуют
-заголовок X-API-Key.
+Доступ: SERVICE_API_KEY обязателен, все запросы (кроме /health) требуют
+заголовок X-API-Key. Для локальной отладки без ключа: ALLOW_NO_AUTH=1.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import secrets
 import shutil
 import sys
 import threading
@@ -46,6 +48,12 @@ import parse_schedule as ps  # noqa: E402
 import schedule_api as api_mod  # noqa: E402
 from service import vk as vk_mod  # noqa: E402
 
+# .env читаем до любых os.environ.get ниже, иначе ключ и модель из него не подхватятся.
+# Уже заданные переменные окружения (Docker, systemd) не перезаписываются.
+ps.load_dotenv(os.environ.get("ENV_FILE") or BASE_DIR / ".env")
+
+log = logging.getLogger("parse-cab")
+
 DATA_DIR = Path(os.environ.get("DATA_DIR", BASE_DIR / "data"))
 JOBS_DIR = DATA_DIR / "jobs"
 MODEL = os.environ.get("POLZA_AI_MODEL", ps.DEFAULT_MODEL)
@@ -61,13 +69,25 @@ MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "25"))
 
 ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 
-ps.load_dotenv(BASE_DIR / ".env")
+ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "") == "1"
+# Ниже этой уверенности строка помечается needs_review (проверить глазами)
+REVIEW_THRESHOLD = int(os.environ.get("REVIEW_THRESHOLD", "70"))
+
+if not API_KEY and not ALLOW_NO_AUTH:
+    raise RuntimeError(
+        "не задан SERVICE_API_KEY: без него любой сможет запускать платные разборы. "
+        "Задайте ключ в .env (для локальной отладки — ALLOW_NO_AUTH=1)."
+    )
+if not API_KEY:
+    log.warning("SERVICE_API_KEY не задан, авторизация отключена (ALLOW_NO_AUTH=1)")
+
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="parse-cab", version="1.0.0", description="Разбор расписания по фотографиям")
 _pool = ThreadPoolExecutor(max_workers=WORKERS)
 _lock = threading.Lock()
 _jobs: dict[str, "Job"] = {}
+_post_jobs: dict[str, str] = {}  # «owner_id_post_id» -> job_id: один пост = один разбор
 
 
 # ---------------------------------------------------------------------------
@@ -125,13 +145,15 @@ def _load_jobs() -> None:
             job.error = "сервис перезапущен во время разбора"
             job.save()
         _jobs[job.id] = job
+        if job.post and job.status != "failed":
+            _post_jobs[job.post] = job.id
 
 
 _load_jobs()
 
 
 def _require_key(x_api_key: str | None = Header(default=None)) -> None:
-    if API_KEY and x_api_key != API_KEY:
+    if API_KEY and not secrets.compare_digest((x_api_key or "").encode(), API_KEY.encode()):
         raise HTTPException(status_code=401, detail="неверный или отсутствующий X-API-Key")
 
 
@@ -148,40 +170,49 @@ def _candidates() -> list[str]:
 
 
 def _flatten(result: list[dict[str, Any]], raw: dict[str, Any]) -> list[dict[str, Any]]:
-    """Плоский список «группа/дата/пара/кабинет» — удобно грузить в базу."""
+    """Плоский список для базы: одна строка = кабинет одной подгруппы одной пары.
+
+    `item_index` — порядок подгруппы в паре сверху вниз (0 — верхняя строка).
+    `needs_review` = true, если кабинет не прочитан, уверенность ниже порога
+    (REVIEW_THRESHOLD, по умолчанию 70) или код группы распознан неуверенно.
+    """
     rows: list[dict[str, Any]] = []
     for group in raw.get("groups", []):
         name = group.get("client_name", "")
         date = group.get("date", "")
+        group_confidence = group.get("client_confidence")
+        group_confidence = 100 if group_confidence is None else int(group_confidence)
         for lesson in group.get("lessons", []):
-            items = lesson.get("items") or []
-            if not items:
-                continue
-            base = {
-                "client_name": name,
-                "date": date,
-                "lesson": lesson.get("number"),
-                "subject": items[0].get("subject", ""),
-                "kind": items[0].get("kind", ""),
-                "teacher": items[0].get("teacher", ""),
-                "source": items[0].get("source", ""),
-                "location": items[0].get("location", ""),
-                "confidence": items[0].get("confidence", 0),
-            }
-            if len(items) > 1:
-                base["items"] = [
+            for index, item in enumerate(lesson.get("items") or []):
+                location = str(item.get("location") or "")
+                confidence = int(item.get("confidence") or 0)
+                reasons = []
+                if not location:
+                    reasons.append("кабинет не прочитан")
+                if confidence < REVIEW_THRESHOLD:
+                    reasons.append(f"уверенность {confidence} ниже {REVIEW_THRESHOLD}")
+                if group_confidence < REVIEW_THRESHOLD:
+                    reasons.append(f"группа распознана неуверенно ({group_confidence})")
+                rows.append(
                     {
-                        "location": item.get("location", ""),
-                        "confidence": item.get("confidence", 0),
-                        "subject": item.get("subject", ""),
-                        "teacher": item.get("teacher", ""),
+                        "client_name": name,
+                        "client_confidence": group_confidence,
+                        "date": date,
+                        "lesson": lesson.get("number"),
+                        "item_index": index,
                         "subgroup": item.get("subgroup", ""),
+                        "subject": item.get("subject", ""),
+                        "kind": item.get("kind", ""),
+                        "teacher": item.get("teacher", ""),
+                        "location": location,
+                        "confidence": confidence,
+                        "source": item.get("source", ""),
                         "note": item.get("note", ""),
+                        "needs_review": bool(reasons),
+                        "review_reason": "; ".join(reasons),
                     }
-                    for item in items
-                ]
-            rows.append(base)
-    rows.sort(key=lambda row: (row["date"], row["client_name"], row["lesson"] or 0))
+                )
+    rows.sort(key=lambda row: (row["date"], row["client_name"], row["lesson"] or 0, row["item_index"]))
     return rows
 
 
@@ -222,12 +253,18 @@ def _run_job(job: Job) -> None:
         (job.dir / "flat.json").write_text(
             json.dumps(_flatten(result, raw), ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if not result:
+            raise RuntimeError("ни одной группы не распознано (см. raw.json и лог сервиса)")
         items = [item for group in raw["groups"] for lesson in group["lessons"] for item in lesson["items"]]
         job.groups = len(result)
         job.items = len(items)
         job.rooms = sum(1 for item in items if item.get("location"))
         job.cost_rub = float(raw.get("cost_rub") or 0)
-        job.warnings = raw.get("warnings") or []
+        job.warnings = list(raw.get("warnings") or [])
+        pages_read = len(raw.get("pages") or [])
+        if pages_read < len(images):
+            # при нескольких листах парсер молча пропускает нечитаемый — не скрываем это
+            job.warnings.append(f"разобрано листов {pages_read} из {len(images)}: остальные не удалось прочитать")
         job.pages_done = job.pages_total
         job.status = "done"
     except Exception as exc:  # noqa: BLE001 - задание не должно ронять сервис
@@ -253,7 +290,7 @@ def health() -> dict[str, Any]:
         "schedule_api": SCHEDULE_API,
         "workers": WORKERS,
         "jobs": len(_jobs),
-        "data_dir": str(DATA_DIR),
+        "auth": bool(API_KEY),
     }
 
 
@@ -263,8 +300,12 @@ def groups() -> dict[str, Any]:
     return {"count": len(candidates), "groups": candidates}
 
 
-def _job_from_post(post: dict, date: str, group: str) -> Job | None:
-    """Задание по посту; None — пост не наш (нет хештега)."""
+def _job_from_post(post: dict, date: str, group: str) -> tuple[Job, bool] | None:
+    """Задание по посту. None — пост не наш (нет хештега).
+
+    Возвращает (задание, повтор): если этот пост уже разбирается или разобран,
+    отдаётся прежнее задание и новый платный разбор не запускается.
+    """
     text = str(post.get("text") or "")
     if not vk_mod.has_required_hashtag(text, REQUIRED_HASHTAG):
         return None
@@ -274,19 +315,38 @@ def _job_from_post(post: dict, date: str, group: str) -> Job | None:
     if len(urls) > MAX_FILES:
         raise HTTPException(status_code=400, detail=f"слишком много фото (максимум {MAX_FILES})")
     resolved_date = ps.normalize_date(date) or vk_mod.date_from_text(text)
-    job = Job(
-        id=uuid.uuid4().hex[:12],
-        date=resolved_date,
-        group=group.strip(),
-        photo_urls=urls,
-        post=str(post.get("id") or ""),
-    )
-    job.pages_total = len(urls)
+    post_key = f"{post.get('owner_id', '')}_{post['id']}" if post.get("id") else ""
     with _lock:
+        if post_key:
+            existing = _jobs.get(_post_jobs.get(post_key, ""))
+            if existing is not None and existing.status != "failed":
+                return existing, True
+        job = Job(
+            id=uuid.uuid4().hex[:12],
+            date=resolved_date,
+            group=group.strip(),
+            photo_urls=urls,
+            post=post_key,
+        )
+        job.pages_total = len(urls)
         _jobs[job.id] = job
+        if post_key:
+            _post_jobs[post_key] = job.id
     job.save()
     _pool.submit(_run_job, job)
-    return job
+    return job, False
+
+
+def _vk_response(job: Job, duplicate: bool) -> dict[str, Any]:
+    response = {
+        "job_id": job.id,
+        "status": job.status,
+        "photos": len(job.photo_urls) or len(job.files),
+        "date": job.date,
+    }
+    if duplicate:
+        response["duplicate"] = True
+    return response
 
 
 @app.post("/vk/event", status_code=202, dependencies=[Depends(_require_key)])
@@ -301,10 +361,10 @@ async def vk_event(request: Request) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="тело должно быть JSON") from exc
     post = payload.get("object") if isinstance(payload.get("object"), dict) else payload
-    job = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
-    if job is None:
+    created = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+    if created is None:
         return {"skipped": True, "reason": f"нет хештега {REQUIRED_HASHTAG}"}
-    return {"job_id": job.id, "status": job.status, "photos": len(job.photo_urls), "date": job.date}
+    return _vk_response(*created)
 
 
 @app.post("/vk/post", status_code=202, dependencies=[Depends(_require_key)])
@@ -322,10 +382,10 @@ async def vk_post(request: Request) -> dict[str, Any]:
         post = vk_mod.fetch_post(owner_id, post_id, VK_TOKEN)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    job = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
-    if job is None:
+    created = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+    if created is None:
         return {"skipped": True, "reason": f"нет хештега {REQUIRED_HASHTAG}"}
-    return {"job_id": job.id, "status": job.status, "photos": len(job.photo_urls), "date": job.date}
+    return _vk_response(*created)
 
 
 @app.post("/jobs", status_code=202, dependencies=[Depends(_require_key)])
@@ -413,5 +473,8 @@ def delete_job(job_id: str) -> dict[str, str]:
     if job.status == "running":
         _jobs[job_id] = job
         raise HTTPException(status_code=409, detail="задание выполняется")
+    for key, value in list(_post_jobs.items()):
+        if value == job_id:
+            del _post_jobs[key]
     shutil.rmtree(job.dir, ignore_errors=True)
     return {"deleted": job_id}
