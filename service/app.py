@@ -53,6 +53,7 @@ FALLBACKS = [name.strip() for name in os.environ.get("POLZA_AI_FALLBACK", "").sp
 SCHEDULE_API = os.environ.get("SCHEDULE_API_URL", api_mod.DEFAULT_API_URL)
 CLIENTS_URL = os.environ.get("CLIENTS_URL", ps.DEFAULT_CLIENTS_URL)
 API_KEY = os.environ.get("SERVICE_API_KEY", "")
+REQUIRED_HASHTAG = os.environ.get("VK_REQUIRED_HASHTAG", vk_mod.REQUIRED_HASHTAG)
 VK_TOKEN = os.environ.get("VK_ACCESS_TOKEN", "")
 WORKERS = int(os.environ.get("WORKERS", "1"))
 MAX_FILES = int(os.environ.get("MAX_FILES", "20"))
@@ -262,13 +263,16 @@ def groups() -> dict[str, Any]:
     return {"count": len(candidates), "groups": candidates}
 
 
-def _job_from_post(post: dict, date: str, group: str) -> Job:
+def _job_from_post(post: dict, date: str, group: str) -> Job | None:
+    """Задание по посту; None — пост не наш (нет хештега)."""
+    text = str(post.get("text") or "")
+    if not vk_mod.has_required_hashtag(text, REQUIRED_HASHTAG):
+        return None
     urls = vk_mod.photos_from_post(post)
     if not urls:
         raise HTTPException(status_code=400, detail="в посте нет фотографий")
     if len(urls) > MAX_FILES:
         raise HTTPException(status_code=400, detail=f"слишком много фото (максимум {MAX_FILES})")
-    text = str(post.get("text") or "")
     resolved_date = ps.normalize_date(date) or vk_mod.date_from_text(text)
     job = Job(
         id=uuid.uuid4().hex[:12],
@@ -298,6 +302,8 @@ async def vk_event(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="тело должно быть JSON") from exc
     post = payload.get("object") if isinstance(payload.get("object"), dict) else payload
     job = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+    if job is None:
+        return {"skipped": True, "reason": f"нет хештега {REQUIRED_HASHTAG}"}
     return {"job_id": job.id, "status": job.status, "photos": len(job.photo_urls), "date": job.date}
 
 
@@ -317,6 +323,8 @@ async def vk_post(request: Request) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     job = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+    if job is None:
+        return {"skipped": True, "reason": f"нет хештега {REQUIRED_HASHTAG}"}
     return {"job_id": job.id, "status": job.status, "photos": len(job.photo_urls), "date": job.date}
 
 
