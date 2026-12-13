@@ -250,3 +250,52 @@ class IntegrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ServiceFlatTest(unittest.TestCase):
+    def test_flat_rows(self):
+        from service.app import _flatten
+
+        result = [
+            {"client_name": "Б-21", "schedule": {"date": "2026-12-14", "lessons": [
+                {"number": 1, "items": [{"location": "56", "confidence": 88}]},
+            ]}},
+        ]
+        raw = {"groups": [{
+            "client_name": "Б-21", "date": "2026-12-14",
+            "lessons": [{"number": 1, "items": [
+                {"location": "56", "confidence": 88, "subject": "Экономика организации",
+                 "kind": "лекция", "teacher": "Ковалева Е. А.", "source": "sheet"},
+            ]}],
+        }]}
+        rows = _flatten(result, raw)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["client_name"], "Б-21")
+        self.assertEqual(rows[0]["lesson"], 1)
+        self.assertEqual(rows[0]["location"], "56")
+        self.assertEqual(rows[0]["source"], "sheet")
+
+
+class VkTest(unittest.TestCase):
+    def test_photos_from_post(self):
+        from service import vk
+
+        post = {
+            "attachments": [
+                {"type": "photo", "photo": {"sizes": [
+                    {"width": 320, "height": 240, "url": "u320"},
+                    {"width": 1280, "height": 960, "url": "u1280"},
+                ]}},
+                {"type": "link", "link": {"url": "x"}},
+                {"type": "photo", "photo": {"sizes": [{"width": 800, "height": 600, "url": "u800"}]}},
+            ]
+        }
+        self.assertEqual(vk.photos_from_post(post), ["u1280", "u800"])
+
+    def test_date_from_text(self):
+        from service import vk
+
+        self.assertEqual(vk.date_from_text("Расписание на 14.12.2026"), "14.12.2026")
+        self.assertEqual(vk.date_from_text("на 14.12.26"), "14.12.2026")
+        self.assertEqual(vk.date_from_text("14/12/2026"), "14.12.2026")
+        self.assertEqual(vk.date_from_text("без даты"), "")

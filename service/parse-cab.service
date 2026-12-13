@@ -1,0 +1,17 @@
+[Unit]
+Description=parse-cab — разбор расписания по фото
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/parse-cab
+Environment=DATA_DIR=/opt/parse-cab/data
+EnvironmentFile=/opt/parse-cab/.env
+ExecStart=/opt/parse-cab/.venv/bin/uvicorn service.app:app --host 127.0.0.1 --port 8080 --workers 1
+Restart=always
+RestartSec=3
+User=www-data
+
+[Install]
+WantedBy=multi-user.target
