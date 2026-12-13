@@ -6,15 +6,15 @@ services:
     image: parse-cab:latest
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # только localhost: наружу — через nginx по HTTPS
+      - "127.0.0.1:8080:8080"
     env_file:
       - ../.env
     environment:
       DATA_DIR: /data
       WORKERS: "1"
-      # ключ для доступа к сервису; пусто = без авторизации
-      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
-      # адрес электронного расписания (на сервере колледжа может быть внутренним)
-      SCHEDULE_API_URL: ${SCHEDULE_API_URL:-https://app.omsktec.ru/api/schedule}
+      # SERVICE_API_KEY, SCHEDULE_API_URL и остальное берутся из ../.env (env_file).
+      # Не дублируйте их здесь: `environment` перекрывает env_file, и значение
+      # из .env тихо заменилось бы пустым.
     volumes:
       - ./data:/data

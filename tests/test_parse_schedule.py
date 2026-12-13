@@ -254,6 +254,12 @@ if __name__ == "__main__":
 
 class ServiceFlatTest(unittest.TestCase):
     def test_flat_rows(self):
+        # service.app требует ключ при импорте; для этого теста хватает
+        # разрешения работать без авторизации и пустого ENV_FILE.
+        import os
+
+        os.environ.setdefault("ALLOW_NO_AUTH", "1")
+        os.environ.setdefault("ENV_FILE", os.devnull)
         from service.app import _flatten
 
         result = [
