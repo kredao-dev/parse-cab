@@ -17,6 +17,14 @@ from pathlib import Path
 VK_API = "https://api.vk.com/method/"
 VK_VERSION = "5.199"
 DATE_RE = re.compile(r"(\d{1,2})[.\-/](\d{1,2})(?:[.\-/](\d{2,4}))?")
+REQUIRED_HASHTAG = "#Расписаниезанятий@couples_schedul"
+
+
+def has_required_hashtag(text: str, hashtag: str = REQUIRED_HASHTAG) -> bool:
+    """Берём пост, только если в тексте есть наш хештег (регистр не важен)."""
+    if not hashtag:
+        return True
+    return hashtag.casefold() in (text or "").casefold()
 
 
 def best_photo_url(photo: dict) -> str:
