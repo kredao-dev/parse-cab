@@ -27,7 +27,6 @@ jobs:
             ${{ secrets.USER }}@${{ secrets.HOST }} << 'EOF'
             set -e
             cd /srv/parse-cab
-            git fetch origin
             git checkout main
             git pull origin main
             docker compose -f service/docker-compose.yml up -d --build
