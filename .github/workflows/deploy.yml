@@ -1,0 +1,39 @@
+name: Деплой
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+      KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+    steps:
+      - name: Подготовка SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Деплой на сервер
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ secrets.PORT }} \
+            ${{ secrets.USER }}@${{ secrets.HOST }} << 'EOF'
+            set -e
+            cd /srv/parse-cab
+            git fetch origin
+            git checkout main
+            git pull origin main
+            docker compose -f service/docker-compose.yml up -d --build
+            echo "✅ Готово"
+          EOF
+
+      - name: Удалить ключ
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

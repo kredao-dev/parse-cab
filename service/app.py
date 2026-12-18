@@ -31,6 +31,8 @@ import shutil
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -39,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
@@ -63,6 +65,10 @@ CLIENTS_URL = os.environ.get("CLIENTS_URL", ps.DEFAULT_CLIENTS_URL)
 API_KEY = os.environ.get("SERVICE_API_KEY", "")
 REQUIRED_HASHTAG = os.environ.get("VK_REQUIRED_HASHTAG", vk_mod.REQUIRED_HASHTAG)
 VK_TOKEN = os.environ.get("VK_ACCESS_TOKEN", "")
+VK_CONFIRMATION_CODE = os.environ.get("VK_CONFIRMATION_CODE", "")
+VK_SECRET = os.environ.get("VK_SECRET", "")
+SCHEDULE_BACKEND_URL = os.environ.get("SCHEDULE_BACKEND_URL", "").rstrip("/")
+SCHEDULE_BACKEND_TOKEN = os.environ.get("SCHEDULE_BACKEND_TOKEN", "")
 WORKERS = int(os.environ.get("WORKERS", "1"))
 MAX_FILES = int(os.environ.get("MAX_FILES", "20"))
 MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "25"))
@@ -115,6 +121,9 @@ class Job:
     error: str = ""
     warnings: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    upload_status: str = ""  # skipped | done | failed
+    upload_error: str = ""
+    upload_result: dict[str, Any] = field(default_factory=dict)
 
     def public(self) -> dict[str, Any]:
         data = asdict(self)
@@ -167,6 +176,28 @@ def _candidates() -> list[str]:
         return ps.fetch_candidate_groups(CLIENTS_URL, DATA_DIR / "cache")
     except Exception:  # noqa: BLE001 - без списка тоже работаем
         return []
+
+
+def _upload_to_backend(result: list[dict[str, Any]]) -> dict[str, Any]:
+    """Отправляет распознанные кабинеты в backend расписания."""
+    if not SCHEDULE_BACKEND_URL:
+        return {"skipped": True, "reason": "SCHEDULE_BACKEND_URL не задан"}
+    url = f"{SCHEDULE_BACKEND_URL}/api/schedule/ai/locations"
+    body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if SCHEDULE_BACKEND_TOKEN:
+        headers["X-API-TOKEN"] = SCHEDULE_BACKEND_TOKEN
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"backend {exc.code}: {detail[:500]}") from exc
+    try:
+        return json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return {"raw": raw[:500]}
 
 
 def _flatten(result: list[dict[str, Any]], raw: dict[str, Any]) -> list[dict[str, Any]]:
@@ -266,6 +297,20 @@ def _run_job(job: Job) -> None:
             # при нескольких листах парсер молча пропускает нечитаемый — не скрываем это
             job.warnings.append(f"разобрано листов {pages_read} из {len(images)}: остальные не удалось прочитать")
         job.pages_done = job.pages_total
+
+        if SCHEDULE_BACKEND_URL:
+            try:
+                job.upload_result = _upload_to_backend(result)
+                job.upload_status = "done"
+                log.info("job %s: загружено в backend: %s", job.id, job.upload_result)
+            except Exception as exc:  # noqa: BLE001
+                job.upload_status = "failed"
+                job.upload_error = f"{type(exc).__name__}: {exc}"
+                job.warnings.append(f"не удалось загрузить в backend: {job.upload_error}")
+                log.exception("job %s: ошибка загрузки в backend", job.id)
+        else:
+            job.upload_status = "skipped"
+
         job.status = "done"
     except Exception as exc:  # noqa: BLE001 - задание не должно ронять сервис
         job.status = "failed"
@@ -288,6 +333,7 @@ def health() -> dict[str, Any]:
         "model": MODEL,
         "fallbacks": FALLBACKS,
         "schedule_api": SCHEDULE_API,
+        "backend_upload": bool(SCHEDULE_BACKEND_URL),
         "workers": WORKERS,
         "jobs": len(_jobs),
         "auth": bool(API_KEY),
@@ -349,12 +395,51 @@ def _vk_response(job: Job, duplicate: bool) -> dict[str, Any]:
     return response
 
 
+@app.post("/vk/callback")
+async def vk_callback(request: Request) -> PlainTextResponse:
+    """Публичный Callback API ВК: confirmation + приём wall_post_new.
+
+    VK требует ответ "ok" за ~5 секунд, иначе шлёт повторы. Разбор идёт в фоне.
+    """
+    try:
+        payload = await request.json()
+    except ValueError:
+        return PlainTextResponse("bad request", status_code=400)
+
+    if VK_SECRET and payload.get("secret") != VK_SECRET:
+        log.warning("VK callback: неверный secret")
+        return PlainTextResponse("forbidden", status_code=403)
+
+    event_type = payload.get("type")
+    if event_type == "confirmation":
+        if not VK_CONFIRMATION_CODE:
+            log.error("VK confirmation запрошен, но VK_CONFIRMATION_CODE не задан")
+            return PlainTextResponse("not configured", status_code=500)
+        return PlainTextResponse(VK_CONFIRMATION_CODE)
+
+    if event_type == "wall_post_new":
+        post = payload.get("object") if isinstance(payload.get("object"), dict) else {}
+        try:
+            created = _job_from_post(post, date=str(payload.get("date") or ""), group=str(payload.get("group") or ""))
+            if created is None:
+                log.info("VK post пропущен: нет хештега %s", REQUIRED_HASHTAG)
+            else:
+                job, duplicate = created
+                log.info("VK post принят: job=%s duplicate=%s post=%s", job.id, duplicate, job.post)
+        except Exception:  # noqa: BLE001 - VK должен получить ok, иначе будет ретраить
+            log.exception("Ошибка при приёме VK wall_post_new")
+        return PlainTextResponse("ok")
+
+    log.info("VK event: type=%s group_id=%s event_id=%s", event_type, payload.get("group_id"), payload.get("event_id"))
+    return PlainTextResponse("ok")
+
+
 @app.post("/vk/event", status_code=202, dependencies=[Depends(_require_key)])
 async def vk_event(request: Request) -> dict[str, Any]:
     """Принимает событие Callback API ВК (wall_post_new) или сам пост.
 
-    main.py колледжа может просто переслать тело события сюда:
-    `requests.post(PARSE_URL + "/vk/event", json=event)`.
+    Можно использовать для внутренней пересылки события:
+    `requests.post(PARSE_URL + "/vk/event", json=event, headers={"X-API-Key": ...})`.
     """
     try:
         payload = await request.json()

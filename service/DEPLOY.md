@@ -7,22 +7,25 @@
 
 1. Склонировать репозиторий на сервер:
    ```bash
-   git clone https://github.com/kredao-dev/parse-cab.git
-   cd parse-cab
-   git checkout microservice   # пока сервис живёт в этой ветке
+   git clone <URL_РЕПОЗИТОРИЯ> /srv/parse-cab
+   cd /srv/parse-cab
+   git checkout main
    ```
-2. Создать `.env` из примера и вписать **два** значения:
+2. Создать `.env` из примера и заполнить значения:
    ```bash
    cp .env.example .env
    nano .env
    ```
+   Минимум:
    - `POLZA_AI_API_KEY` — ключ Polza.ai;
-   - `SERVICE_API_KEY` — сгенерировать: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
-3. Проверить, что электронное расписание доступно с сервера:
+   - `SERVICE_API_KEY` — сгенерировать: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`;
+   - `VK_CONFIRMATION_CODE`, `VK_SECRET` — из настроек Callback API ВК;
+   - `SCHEDULE_BACKEND_URL=http://omsktec-api:8000` — backend расписания во внутренней docker-сети;
+   - `SCHEDULE_BACKEND_TOKEN` — токен для `X-API-TOKEN` (`POST /api/schedule/ai/locations`).
+3. Убедиться, что внешняя docker-сеть `schedule` существует (её создаёт compose бэкенда):
    ```bash
-   curl -s "https://app.omsktec.ru/api/schedule/clients" | head -c 200
+   docker network ls | grep schedule
    ```
-   Если внутри сети адрес другой — поправить `SCHEDULE_API_URL` в `.env`.
 
 ## Путь 1: Docker
 

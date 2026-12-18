@@ -4,6 +4,7 @@ services:
       context: ..
       dockerfile: service/Dockerfile
     image: parse-cab:latest
+    container_name: parse-cab
     restart: unless-stopped
     ports:
       # только localhost: наружу — через nginx по HTTPS
@@ -13,8 +14,15 @@ services:
     environment:
       DATA_DIR: /data
       WORKERS: "1"
-      # SERVICE_API_KEY, SCHEDULE_API_URL и остальное берутся из ../.env (env_file).
-      # Не дублируйте их здесь: `environment` перекрывает env_file, и значение
-      # из .env тихо заменилось бы пустым.
+      # Остальные переменные (ключи, VK, backend URL/token) берутся из ../.env.
+      # Не дублируйте их здесь: `environment` перекрывает env_file.
     volumes:
       - ./data:/data
+    networks:
+      - schedule
+
+networks:
+  schedule:
+    external: true
+    name: schedule
+    driver: bridge
