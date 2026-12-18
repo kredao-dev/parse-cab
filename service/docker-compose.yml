@@ -6,9 +6,6 @@ services:
     image: parse-cab:latest
     container_name: parse-cab
     restart: unless-stopped
-    ports:
-      # только localhost: наружу — через nginx по HTTPS
-      - "127.0.0.1:8080:8080"
     env_file:
       - ../.env
     environment:
