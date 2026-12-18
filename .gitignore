@@ -12,3 +12,5 @@ result_raw.json
 .ruff_cache/
 bench/cells/
 bench/montage_*.png
+data/
+service/data/
